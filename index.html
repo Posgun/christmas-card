@@ -6,7 +6,12 @@
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
-<title>MERRY CHRISTMAS lulu · ASCII</title>
+<title>给lulu的圣诞卡片</title>
+<meta name="description" content="MERRY CHRISTMAS lulu · I LOVE YOU · jvjv">
+<meta property="og:type" content="website">
+<meta property="og:title" content="给lulu的圣诞卡片">
+<meta property="og:description" content="MERRY CHRISTMAS lulu · I LOVE YOU">
+<meta name="twitter:card" content="summary">
 <style>
   html, body {
     margin: 0; padding: 0; width: 100%; height: 100%;
@@ -20,11 +25,35 @@
     background:
       radial-gradient(ellipse 75% 65% at 50% 46%, rgba(0,0,0,0) 55%, rgba(0,0,0,0.55) 100%);
   }
+#musicBtn {
+  position: fixed;
+  right: 14px;
+  bottom: 14px;
+  z-index: 20;
+  font: 11px/1 "Consolas", "Menlo", monospace;
+  letter-spacing: 0.14em;
+  color: #d6def0;
+  background: rgba(8, 12, 22, 0.55);
+  border: 1px solid rgba(150, 160, 190, 0.35);
+  border-radius: 2px;
+  padding: 9px 11px;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  backdrop-filter: blur(2px);
+  transition: color .2s, border-color .2s, opacity .2s;
+}
+#musicBtn:active { transform: translateY(1px); }
+#musicBtn.off {
+  color: #6b7390;
+  border-color: rgba(110, 118, 145, 0.25);
+}
 </style>
 </head>
 <body>
 <canvas id="stage"></canvas>
 <div id="vignette"></div>
+<button id="musicBtn" type="button">♪ MUSIC ON</button>
 <script>
 "use strict";
 
@@ -79,6 +108,11 @@ const ROT_SPEED = 17.8 / DEG;  // 约 17.8°/s（与视频一致）
 // T_TREE_END 在 MESSAGE 定义后按「打字完成 + T_TREE_HOLD」重算
 let T_TREE_END = 20.0;
 const T_ROSE_AUTO = 30.0;      // 玫瑰停留足够久后无人操作则整体循环
+const T_TREE_OUT = 1.6;       // 圣诞树反向消散退场时长
+const T_ROSE_OUT = 2.8;       // 玫瑰花束反向消散退场时长
+let T_ROSE_START = 0;         // 树退场结束、玫瑰开始
+let T_ROSE_OUT_START = 0;     // 玫瑰退场开始
+let T_CYCLE_END = 0;          // 整个循环结束并回到圣诞树
 
 // 玫瑰场景局部时间线（roseT）
 const R_GROW   = [0.2, 4.2];   // 叶丛 / 茎 / 包装生长
@@ -552,8 +586,8 @@ function resize() {
   glowBuf  = new Float32Array(cols * rows);
 
   OX = W / 2;
-  GY = H * (60 / 74);                 // 地面线约在第 60 行
-  WS = Math.min(H * (17.6 / 74), (W * 0.94) / 3.7);
+  GY = H * (61.8 / 74);               // 地面线；顶部为 ASCII 大标题留位
+  WS = Math.min(H * (10.0 / 74), (W * 0.94) / 3.7);
 }
 window.addEventListener("resize", resize);
 resize();
@@ -630,8 +664,11 @@ const MONO = 'Consolas, Menlo, "DejaVu Sans Mono", "PingFang SC", "Microsoft YaH
 // 圣诞树祝福文字（打字机逐字出现）
 const MESSAGE = "MERRY CHRISTMAS lulu";
 const SIGN_TEXT = "jvjv";
-// 打字完成后停留 5s 再进入玫瑰场景
+// 打字完成后停留 5s，随后反向消散，再进入玫瑰场景
 T_TREE_END = T_MSG + MESSAGE.length / T_TYPE_CPS + T_TREE_HOLD;
+T_ROSE_START = T_TREE_END + T_TREE_OUT;
+T_ROSE_OUT_START = T_ROSE_START + T_ROSE_AUTO;
+T_CYCLE_END = T_ROSE_OUT_START + T_ROSE_OUT;
 
 // 全角字符（中文/中文标点）占 1em，西文约 0.58em，空格更窄
 function isWideChar(c) {
@@ -900,38 +937,92 @@ function roseBasis(d) {
 
 // 玫瑰大字位置（世界点 BOTTOM_Y-0.28 的投影）
 function roseLayout2D() {
-  const rws = Math.min(H * (15.8 / 74), W * 0.88 / 2.7);
-  const rgy = H * 0.62;
-  return { rws, rgy, msgY: rgy - (RBOTTOM_Y - 0.26) * rws };
+  // 缩小并下移，给顶部 ASCII 标题留位
+  const rws = Math.min(H * (11.7 / 74), W * 0.9 / 2.7);
+  const rgy = H * 0.715;
+  return { rws, rgy };
 }
 
-function roseMsgRect(rt, msgY) {
+function roseMsgRect(rt) {
   if (rt < R_MSG) return null;
-  const fs = U * 1.9;
-  const L = textLayout(R_MSG_TEXT, fs);
-  return { x0: OX - L.totalW / 2 - U * 2.5, x1: OX + L.totalW / 2 + U * 2.5,
-    y0: msgY - fs * 0.85, y1: msgY + U * 2.2 };
+  return buildTitleBlock("rose").rect;
 }
 
-function flushGrid() {
+// 稳定的逐格随机数，用于消散边界的碎裂抖动
+function dissolveHash(idx) {
+  const x = Math.sin(idx * 12.9898 + 78.233) * 43758.5453;
+  return x - Math.floor(x);
+}
+const DISSOLVE_SPARKS = [".", "'", "*", "+", "x", ","];
+const DISSOLVE_FLY = 0.18; // 单个字符从开始消散到熄灭的进度窗口
+
+// 退场首帧扫描到的主体上下行范围，用于把消散顺序归一化到主体本身
+let dissolveReady = false, dissolveMinR = 0, dissolveMaxR = 1;
+
+// exitP: 0=正常，1=完全消散。仅作用于 3D 主体（depth > -1000），
+// 星空/地面等背景层不参与，避免背景被一起擦掉。
+function flushGrid(exitP = 0) {
   const buckets = new Map();
   const glowList = [];
+  const flyList = [];
   let n = 0;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.font = `${fontSize}px ${MONO}`;
+  const dissolving = exitP > 0 && exitP < 1;
+  if (exitP <= 0) dissolveReady = false;
+
+  // 退场刚开始时，按本帧完整缓冲确定主体占据的行范围（自动适配布局）
+  if (dissolving && !dissolveReady) {
+    let mn = rows, mx = -1;
+    for (let idx = 0; idx < cols * rows; idx++) {
+      if (charBuf[idx] === 32 || charBuf[idx] === 0) continue;
+      if (depthBuf[idx] <= -1000) continue;
+      const r = (idx / cols) | 0;
+      if (r < mn) mn = r;
+      if (r > mx) mx = r;
+    }
+    if (mx > mn) { dissolveMinR = mn; dissolveMaxR = mx; }
+    dissolveReady = true;
+  }
+
   for (let idx = 0; idx < cols * rows; idx++) {
     const code = charBuf[idx];
     if (code === 32 || code === 0) continue;
+
+    let flyK = -1;
+    if (dissolving && depthBuf[idx] > -1000) {
+      const r = (idx / cols) | 0;
+      const v = dissolveMaxR > dissolveMinR
+        ? clamp((r - dissolveMinR) / (dissolveMaxR - dissolveMinR), 0, 1)
+        : r / rows;                            // 0=主体顶端，1=底端
+      const h = dissolveHash(idx);
+      // 顶部先消失、底部后消失；阈值上限留出飞散窗口，保证切场前飘完
+      const threshold = v * 0.64 + h * 0.16;
+      if (exitP >= threshold) {
+        const k = (exitP - threshold) / DISSOLVE_FLY;
+        if (k >= 1) continue;                    // 已彻底消散
+        flyK = k;
+      } else if (threshold - exitP < 0.05) {
+        // 消散前沿：临近消失时剧烈闪烁并增强辉光
+        glowBuf[idx] = Math.max(glowBuf[idx],
+          0.55 + 0.45 * Math.sin(exitP * 46 + h * 12));
+      }
+    }
+
     n++;
-    if (glowBuf[idx] > 0.05) glowList.push(idx);
-    else {
+    if (flyK >= 0) {
+      flyList.push({ idx, k: flyK });
+    } else if (glowBuf[idx] > 0.05) {
+      glowList.push(idx);
+    } else {
       const ci = colBuf[idx];
       let arr = buckets.get(ci);
       if (!arr) { arr = []; buckets.set(ci, arr); }
       arr.push(idx);
     }
   }
+
   for (const [ci, arr] of buckets) {
     ctx.fillStyle = css(ci);
     for (let q = 0; q < arr.length; q++) {
@@ -948,6 +1039,25 @@ function flushGrid() {
     ctx.shadowBlur = ch * (0.9 + g * 1.5);
     ctx.fillStyle = css(colBuf[idx]);
     ctx.fillText(String.fromCharCode(charBuf[idx]), (c + 0.5) * cw, (r + 0.5) * ch);
+    ctx.restore();
+  }
+  // 正在飞散的字符：向上漂移、淡出，后半程碎成火花点
+  for (const f of flyList) {
+    const idx = f.idx;
+    const c = idx % cols, r = (idx / cols) | 0;
+    const h = dissolveHash(idx + 991);
+    const flick = 0.5 + 0.5 * Math.sin(idx * 3.7 + exitP * 70);
+    const x = (c + 0.5) * cw + (h - 0.5) * cw * f.k * 3.4;
+    const y = (r + 0.5) * ch - f.k * U * 2.8;
+    const showCode = f.k > 0.32
+      ? DISSOLVE_SPARKS[(idx + ((exitP * 40) | 0)) % DISSOLVE_SPARKS.length]
+      : String.fromCharCode(charBuf[idx]);
+    ctx.save();
+    ctx.globalAlpha = clamp(Math.pow(1 - f.k, 0.7) * (0.6 + 0.4 * flick), 0, 1);
+    ctx.shadowColor = css(colBuf[idx]);
+    ctx.shadowBlur = ch * (1.6 + f.k * 1.6);
+    ctx.fillStyle = css(colBuf[idx]);
+    ctx.fillText(showCode, x, y);
     ctx.restore();
   }
   return n;
@@ -973,6 +1083,169 @@ function applyBloom(strength = 0.15, blurPx = 0) {
   ctx.imageSmoothingEnabled = true;
   ctx.filter = `blur(${blurPx || U * 0.55}px)`;
   ctx.drawImage(bloomCv, 0, 0, bw, bh, 0, 0, W, H);
+  ctx.restore();
+}
+
+/* ============================================================
+ * ASCII 点阵标题：把大字离屏渲染后按像素覆盖度采样，
+ * 每个格子用一个有粗细变化的 ASCII 字符填出字形。
+ * ============================================================ */
+const TITLE_GLYPHS = [".", ":", "+", "=", "*", "x", "%", "#", "@"];
+const titleLineCache = new Map();
+const titleBlockCache = new Map();
+
+function rasterAsciiLine(text, fontPxPhys) {
+  const key = `${text}|${fontPxPhys.toFixed(1)}|${cw.toFixed(2)}|${ch.toFixed(2)}`;
+  const hit = titleLineCache.get(key);
+  if (hit) return hit;
+
+  const SS = 3; // 离屏超采样
+  const fontPx = Math.max(8, fontPxPhys * SS);
+  const meas = document.createElement("canvas").getContext("2d");
+  meas.font = `900 ${fontPx}px ${MONO}`;
+  const tw = Math.max(SS, Math.ceil(meas.measureText(text).width));
+  const hPx = Math.ceil(fontPx * 1.2);
+
+  const cv = document.createElement("canvas");
+  cv.width = tw; cv.height = hPx;
+  const c = cv.getContext("2d", { willReadFrequently: true });
+  c.font = `900 ${fontPx}px ${MONO}`;
+  c.textAlign = "left";
+  c.textBaseline = "middle";
+  c.fillStyle = "#fff";
+  c.fillText(text, 0, hPx / 2);
+  const data = c.getImageData(0, 0, tw, hPx).data;
+
+  // 采样块在 x/y 分别对应 cw/ch 物理像素，校正字符格宽高比
+  const cols = Math.max(1, Math.round(tw / (cw * SS)));
+  const rows = Math.max(1, Math.round(hPx / (ch * SS)));
+  const bw = tw / cols, bh = hPx / rows;
+  const codes = new Uint16Array(cols * rows);
+  const charCol = new Uint16Array(cols);
+  const charWPhys = (tw / SS) / Math.max(1, text.length);
+
+  for (let r = 0; r < rows; r++) {
+    const y0 = Math.floor(r * bh), y1 = Math.max(y0 + 1, Math.floor((r + 1) * bh));
+    for (let col = 0; col < cols; col++) {
+      const x0 = Math.floor(col * bw), x1 = Math.max(x0 + 1, Math.floor((col + 1) * bw));
+      let sum = 0, cnt = 0;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          sum += data[(y * tw + x) * 4 + 3];
+          cnt++;
+        }
+      }
+      const a = sum / Math.max(1, cnt * 255);
+      const idx = r * cols + col;
+      charCol[col] = clamp(Math.floor((x0 / SS) / charWPhys), 0, text.length - 1);
+      if (a < 0.12) continue;
+      const gi = Math.min(TITLE_GLYPHS.length - 1,
+        1 + Math.floor(Math.pow(a, 0.9) * (TITLE_GLYPHS.length - 1)));
+      codes[idx] = TITLE_GLYPHS[gi].charCodeAt(0);
+    }
+  }
+
+  const line = { cols, rows, codes, charCol, w: cols * cw, h: rows * ch };
+  if (titleLineCache.size > 24) titleLineCache.clear();
+  titleLineCache.set(key, line);
+  return line;
+}
+
+const TITLE_CFG = {
+  tree: { lines: ["MERRY", "CHRISTMAS", "lulu"], fontH: 0.082, top: 0.030, gap: 0.08 },
+  rose: { lines: ["I LOVE", "YOU"], fontH: 0.104, top: 0.038, gap: 0.08 }
+};
+
+function buildTitleBlock(scene) {
+  const cfg = TITLE_CFG[scene];
+  const ck = `${scene}|${W}x${H}|${cw.toFixed(1)}`;
+  const cached = titleBlockCache.get(ck);
+  if (cached) return cached;
+
+  const longest = Math.max(...cfg.lines.map(s => s.length));
+  // 宽度约束（等宽粗体 advance≈0.6em）+ 顶部高度预算（含署名）
+  let fontPx = Math.min(H * cfg.fontH, (W * 0.94) / (0.62 * longest));
+  const heightBudget = H * 0.27 - U * 2.0;
+  fontPx = Math.min(fontPx, heightBudget / (cfg.lines.length * 1.2 + cfg.lines.length * cfg.gap));
+
+  const raster = cfg.lines.map(t => rasterAsciiLine(t, fontPx));
+  const gapPx = fontPx * cfg.gap;
+  const totalH = raster.reduce((s, l) => s + l.h, 0) + gapPx * (raster.length - 1);
+  const topY = H * cfg.top;
+  let y = topY;
+  const ys = raster.map(l => { const cy = y + l.h / 2; y += l.h + gapPx; return cy; });
+  const bottom = y - gapPx;
+  const maxW = Math.max(...raster.map(l => l.w));
+  const lastW = raster[raster.length - 1].w;
+  const signY = bottom + U * 1.15;
+
+  const block = {
+    raster, ys, topY, bottom, signY, maxW, lastW,
+    totalCols: raster.reduce((s, l) => s + l.cols, 0),
+    rect: {
+      x0: OX - maxW / 2 - U * 2, x1: OX + maxW / 2 + U * 2,
+      y0: topY - U * 0.5, y1: signY + U * 0.8
+    }
+  };
+  titleBlockCache.clear();
+  titleBlockCache.set(ck, block);
+  return block;
+}
+
+function titleRevealCols(block, progress) {
+  let remain = clamp(progress, 0, 1) * block.totalCols;
+  return block.raster.map(l => {
+    const r = Math.min(l.cols, remain);
+    remain -= l.cols;
+    return r;
+  });
+}
+
+// 按颜色分桶批量绘制一行点阵；colorFn(charIndex, col, code) 返回颜色
+function drawAsciiLine(line, cx, cy, revealCols, colorFn, glow) {
+  if (revealCols <= 0) return 0;
+  const buckets = new Map();
+  const x0 = cx - line.w / 2, y0 = cy - line.h / 2;
+  let drawn = 0;
+  for (let r = 0; r < line.rows; r++) {
+    for (let col = 0; col < revealCols; col++) {
+      const code = line.codes[r * line.cols + col];
+      if (!code) continue;
+      const ci = line.charCol[col];
+      const color = colorFn(ci, col, code);
+      let b = buckets.get(color);
+      if (!b) { b = []; buckets.set(color, b); }
+      b.push(x0 + (col + 0.5) * cw, y0 + (r + 0.5) * ch, code);
+      drawn++;
+    }
+  }
+  ctx.save();
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = `${fontSize}px ${MONO}`;
+  ctx.shadowBlur = glow == null ? U * 0.55 : glow;
+  for (const [color, arr] of buckets) {
+    ctx.fillStyle = color;
+    ctx.shadowColor = color;
+    for (let i = 0; i < arr.length; i += 3) {
+      ctx.fillText(String.fromCharCode(arr[i + 2]), arr[i], arr[i + 1]);
+    }
+  }
+  ctx.restore();
+  return drawn;
+}
+
+function drawTitleSign(xRight, y, alpha, shadow, fill, alphaMul = 1) {
+  if (alpha <= 0 || alphaMul <= 0) return;
+  ctx.save();
+  ctx.font = `${U * 0.82}px ${MONO}`;
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  ctx.globalAlpha = alpha * alphaMul;
+  ctx.shadowColor = shadow;
+  ctx.shadowBlur = U * 0.55;
+  ctx.fillStyle = fill;
+  ctx.fillText(SIGN_TEXT, xRight, y);
   ctx.restore();
 }
 
@@ -1021,51 +1294,36 @@ function drawRoseHUD(rt, letters, openN, fallN) {
   ctx.restore();
 }
 
-function drawRoseMessage(rt, msgY) {
-  if (rt < R_MSG) return;
-  const fs = U * 1.9;
-  const L = textLayout(R_MSG_TEXT, fs);
+function drawRoseTitle(rt, outFade = 1) {
+  if (rt < R_MSG || outFade <= 0) return 0;
+  const block = buildTitleBlock("rose");
   const typeDur = R_MSG_TEXT.length / T_TYPE_CPS;
-  const shown = Math.min(L.chars.length, ((rt - R_MSG) * T_TYPE_CPS) | 0);
+  const p = clamp((rt - R_MSG) / typeDur, 0, 1);
+  const reveals = titleRevealCols(block, p);
+  let n = 0;
+
   ctx.save();
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-
-  // 主文字：暖白偏粉，逐字打字并带柔和呼吸辉光
-  if (shown > 0) {
-    ctx.font = `${fs}px ${MONO}`;
-    for (let i = 0; i < shown; i++) {
-      const c = L.chars[i];
-      if (c === " ") continue;
-      const x = OX - L.totalW / 2 + L.prefix[i] + L.advs[i] / 2;
-      const alpha = 0.9 + 0.1 * Math.sin(rt * 4 + i);
-      ctx.globalAlpha = alpha;
-      ctx.shadowColor = "rgba(255,120,150,0.85)";
-      ctx.shadowBlur = U * 0.95;
-      ctx.fillStyle = "rgb(255,232,238)";
-      ctx.fillText(c, x, msgY);
-    }
-  }
-
-  // 署名 jvjv：打字完成后淡入，右对齐于主文字末端下方
-  const signA = clamp((rt - (R_MSG + typeDur + 0.45)) / 0.8, 0, 1);
-  if (signA > 0) {
-    const sf = U * 0.82;
-    ctx.font = `${sf}px ${MONO}`;
-    ctx.textAlign = "right";
-    ctx.globalAlpha = signA;
-    ctx.shadowColor = "rgba(255,196,120,0.7)";
-    ctx.shadowBlur = U * 0.55;
-    ctx.fillStyle = "rgb(255,214,160)";
-    ctx.fillText(SIGN_TEXT, OX + L.totalW / 2, msgY + U * 1.45);
-  }
+  ctx.globalAlpha = (0.92 + 0.08 * Math.sin(rt * 3.2)) * outFade;
+  block.raster.forEach((line, i) => {
+    n += drawAsciiLine(
+      line, OX, block.ys[i], reveals[i],
+      () => "rgb(255,228,236)",
+      U * 0.7
+    );
+  });
   ctx.restore();
+
+  const signA = clamp((rt - (R_MSG + typeDur + 0.45)) / 0.8, 0, 1);
+  drawTitleSign(OX + block.lastW / 2, block.signY, signA,
+    "rgba(255,196,120,0.7)", "rgb(255,214,160)", outFade);
+  return n;
 }
 
-function renderRose(rt) {
-  const { rws, rgy, msgY } = roseLayout2D();
+function renderRose(rt, outP = 0) {
+  const outFade = 1 - smoothstep(0, 0.16, outP);
+  const { rws, rgy } = roseLayout2D();
   const LX = LIGHT_DIR[0], LY = LIGHT_DIR[1], LZ = LIGHT_DIR[2];
-  const mrect = roseMsgRect(rt, msgY);
+  const mrect = roseMsgRect(rt);
   const inClear = (px, py) => mrect && px > mrect.x0 && px < mrect.x1 && py > mrect.y0 && py < mrect.y1;
 
   // ---- 星空 + 十字芒 ----
@@ -1225,13 +1483,13 @@ function renderRose(rt) {
     }
   }
 
-  const letters = flushGrid();
-  drawRoseMessage(rt, msgY);
+  let letters = flushGrid(outP);
+  letters += drawRoseTitle(rt, outFade);
   drawRoseHUD(rt, letters, openN, fallN);
 
-  // 重播提示
-  if (rt > R_MSG + 3) {
-    const a = 0.25 + 0.18 * Math.sin(rt * 2);
+  // 重播提示（退场时一起淡出）
+  if (rt > R_MSG + 3 && outFade > 0) {
+    const a = (0.25 + 0.18 * Math.sin(rt * 2)) * outFade;
     ctx.save();
     ctx.font = `${U * 0.78}px ${MONO}`;
     ctx.textAlign = "center";
@@ -1253,8 +1511,8 @@ function frame(now) {
       userRot += dragVel;
       dragVel *= 0.94;
     }
-    // 玫瑰停留结束后无人操作则整体循环回圣诞树
-    if (simT > T_TREE_END + T_ROSE_AUTO) simT = 0;
+    // 玫瑰停留 + 反向消散结束后，整体循环回圣诞树
+    if (T_CYCLE_END > 0 && simT > T_CYCLE_END) simT = 0;
   }
   const t = simT;
   const rot = t * ROT_SPEED + userRot;
@@ -1273,28 +1531,31 @@ function frame(now) {
   colBuf.fill(0);
   glowBuf.fill(0);
 
-  // ---- 场景分流：圣诞树 / 玫瑰花束 ----
-  if (simT >= T_TREE_END) {
-    renderRose(simT - T_TREE_END);
+  // ---- 场景分流：圣诞树（含反向消散）/ 玫瑰花束（含反向消散）----
+  if (T_ROSE_START > 0 && simT >= T_ROSE_START) {
+    const roseRt = simT - T_ROSE_START;
+    const roseOut = simT > T_ROSE_OUT_START
+      ? clamp((simT - T_ROSE_OUT_START) / T_ROSE_OUT, 0, 1) : 0;
+    renderRose(roseRt, roseOut);
     return;
   }
 
-  // 祝福文字：逐字打字；中英文按全角/半角分别计宽
+  // 圣诞树退场进度：停留结束后在 T_TREE_OUT 内反向消散
+  const treeOut = simT >= T_TREE_END
+    ? clamp((simT - T_TREE_END) / T_TREE_OUT, 0, 1) : 0;
+  const treeTitleFade = 1 - smoothstep(0, 0.16, treeOut);
+
+  // 顶部 ASCII 点阵祝福：按总字符时长把揭示进度映射到各行列
   const msgOn = t >= T_MSG;
-  const msgCount = msgOn ? Math.min(MESSAGE.length, ((t - T_MSG) * T_TYPE_CPS) | 0) : 0;
+  const typeDur = MESSAGE.length / T_TYPE_CPS;
+  const msgProgress = msgOn ? clamp((t - T_MSG) / typeDur, 0, 1) : 0;
+  const msgCount = Math.floor(msgProgress * MESSAGE.length);
   lettersShown = msgCount;
-  // 文字位于原版第 65 行附近；使用 UI 单位而非加密网格
-  const msgY = H * (65.5 / 74);
-  const msgEm = U * 1.06;
-  const ML = textLayout(MESSAGE, msgEm);
-  const msgTotalW = ML.totalW;
-  const msgXStart = OX - msgTotalW / 2;
-  const clearX0 = msgXStart - 3 * U;
-  const clearX1 = msgXStart + ML.prefix[msgCount] + 3 * U;
-  const clearY0 = msgY - 1.5 * U;
-  const clearY1 = msgY + 2.6 * U; // 下方预留署名行
+  const treeBlock = buildTitleBlock("tree");
+  const msgRect = msgOn ? treeBlock.rect : null;
   const inMsgClear = (px, py) =>
-    msgOn && px > clearX0 && px < clearX1 && py > clearY0 && py < clearY1;
+    !!msgRect && px > msgRect.x0 && px < msgRect.x1 &&
+    py > msgRect.y0 && py < msgRect.y1;
 
   // ---- 星空 ----
   for (const s of stars) {
@@ -1458,46 +1719,29 @@ function frame(now) {
     }
   }
 
-  // ---- 输出字符网格（共用分桶绘制） ----
-  let letterCount = flushGrid();
+  // ---- 输出字符网格（共用分桶绘制；退场时反向消散） ----
+  let letterCount = flushGrid(treeOut);
 
-  // ---- 祝福文字：逐格打字，每两格一组，红/金/绿随时间流动 ----
-  if (msgCount > 0) {
-    ctx.save();
-    ctx.font = `${msgEm}px ${MONO}`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    const msgPal = [13, 16, 20]; // RED / GOLD / GREEN_BOX
+  // ---- 顶部 ASCII 点阵祝福：红/金/绿按源字符组流动，退场时淡出 ----
+  if (msgProgress > 0 && treeTitleFade > 0) {
+    const reveals = titleRevealCols(treeBlock, msgProgress);
     const shift = Math.floor(t * 1.5);
-    for (let i = 0; i < msgCount; i++) {
-      const ch2 = ML.chars[i];
-      if (ch2 === " ") continue;
-      const x = msgXStart + ML.prefix[i] + ML.advs[i] / 2;
-      const group = (Math.floor(i / 2) + shift) % 3;
-      const ci = msgPal[group];
-      const alpha = 0.88 + 0.12 * Math.sin(t * 5 + i);
-      ctx.shadowColor = css(ci);
-      ctx.shadowBlur = U * 0.95;
-      ctx.fillStyle = css(ci);
-      ctx.globalAlpha = alpha;
-      ctx.fillText(ch2, x, msgY);
-      letterCount++;
-    }
-
-    // 署名 jvjv：全部打完后淡入，右对齐于主句末端下方
-    const typeEnd = T_MSG + MESSAGE.length / T_TYPE_CPS;
-    const signA = clamp((t - typeEnd - 0.4) / 0.8, 0, 1);
-    if (signA > 0) {
-      const sf = U * 0.8;
-      ctx.font = `${sf}px ${MONO}`;
-      ctx.textAlign = "right";
-      ctx.globalAlpha = signA;
-      ctx.shadowColor = "rgba(255,196,110,0.75)";
-      ctx.shadowBlur = U * 0.6;
-      ctx.fillStyle = "rgb(255,216,164)";
-      ctx.fillText(SIGN_TEXT, msgXStart + msgTotalW, msgY + U * 2.05);
-    }
+    const pal = [13, 16, 20]; // RED / GOLD / GREEN_BOX
+    ctx.save();
+    ctx.globalAlpha = (0.92 + 0.08 * Math.sin(t * 4)) * treeTitleFade;
+    treeBlock.raster.forEach((line, i) => {
+      letterCount += drawAsciiLine(
+        line, OX, treeBlock.ys[i], reveals[i],
+        (charIdx) => css(pal[(Math.floor(charIdx / 2) + shift) % 3]),
+        U * 0.55
+      );
+    });
     ctx.restore();
+
+    // 署名 jvjv：全部打完后淡入，右对齐于最后一行末端下方；退场淡出
+    const signA = clamp((t - (T_MSG + typeDur + 0.45)) / 0.8, 0, 1);
+    drawTitleSign(OX + treeBlock.lastW / 2, treeBlock.signY, signA,
+      "rgba(255,196,110,0.75)", "rgb(255,216,164)", treeTitleFade);
   }
 
   // ---- HUD ----
@@ -1582,6 +1826,182 @@ function drawHUD(t, rot, letters) {
   }
   ctx.restore();
 }
+
+/* ============================================================
+ * 8-bit 圣诞 BGM：Web Audio 实时合成《Jingle Bells》
+ * 方波主旋律 + 三角波贝斯 + 噪声鼓点，无外部音频文件。
+ * 浏览器要求首次发声必须由用户手势触发，因此首次点击后播放。
+ * ============================================================ */
+const BGM = (() => {
+  const BPM = 116;
+  const STEP = 60 / BPM / 4;          // 16 分音符时长
+  // [MIDI 音高, 时值（以八分音符为 1）]；0 为休止
+  const MELODY = [
+    [64, 1], [64, 1], [64, 2],
+    [64, 1], [64, 1], [64, 2],
+    [64, 1], [67, 1], [60, 1.5], [62, 0.5], [64, 2],
+    [65, 1], [65, 1], [65, 1.5], [65, 0.5],
+    [65, 1], [64, 1], [64, 1], [64, 0.5], [64, 0.5],
+    [64, 1], [62, 1], [62, 1], [64, 1], [62, 2], [67, 2]
+  ];
+  const LOOP_STEPS = 64;             // 补齐到 4 小节（每小节 16 个 16 分步）
+
+  let actx = null, master = null, comp = null, delay = null, delayWet = null;
+  let noiseBuf = null;
+  let timer = null, step = 0, nextTime = 0, lastMidi = 64;
+  const leadAt = new Array(LOOP_STEPS).fill(null);
+
+  function midiFreq(m) { return 440 * Math.pow(2, (m - 69) / 12); }
+
+  function buildScore() {
+    let pos = 0;
+    for (const [m, eighth] of MELODY) {
+      const len16 = Math.max(1, Math.round(eighth * 2));
+      if (m > 0 && pos < LOOP_STEPS) leadAt[pos] = { m, len: len16 };
+      pos += len16;
+    }
+  }
+
+  function ensure() {
+    if (actx) return true;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return false;
+    actx = new AC();
+
+    comp = actx.createDynamicsCompressor();
+    comp.threshold.value = -18;
+    comp.ratio.value = 6;
+    comp.connect(actx.destination);
+
+    master = actx.createGain();
+    master.gain.value = 0;
+    master.connect(comp);
+
+    // 简单回声，增加芯片音乐的空间感
+    delay = actx.createDelay(1.0);
+    delay.delayTime.value = STEP * 3;
+    const fb = actx.createGain(); fb.gain.value = 0.22;
+    delayWet = actx.createGain(); delayWet.gain.value = 0.14;
+    delay.connect(fb); fb.connect(delay);
+    delay.connect(delayWet); delayWet.connect(master);
+
+    const len = actx.sampleRate * 0.2;
+    noiseBuf = actx.createBuffer(1, len, actx.sampleRate);
+    const d = noiseBuf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+
+    buildScore();
+    return true;
+  }
+
+  function tone(m, time, dur, type, peak, useDelay) {
+    const o = actx.createOscillator();
+    const g = actx.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(midiFreq(m), time);
+    g.gain.setValueAtTime(0.0001, time);
+    g.gain.linearRampToValueAtTime(peak, time + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0008, time + dur);
+    o.connect(g);
+    g.connect(master);
+    if (useDelay) g.connect(delay);
+    o.start(time);
+    o.stop(time + dur + 0.03);
+  }
+
+  function kick(time, peak = 0.32) {
+    const o = actx.createOscillator();
+    const g = actx.createGain();
+    o.type = "sine";
+    o.frequency.setValueAtTime(150, time);
+    o.frequency.exponentialRampToValueAtTime(48, time + 0.11);
+    g.gain.setValueAtTime(peak, time);
+    g.gain.exponentialRampToValueAtTime(0.001, time + 0.14);
+    o.connect(g); g.connect(master);
+    o.start(time); o.stop(time + 0.16);
+  }
+
+  function noiseHit(time, dur, peak, freq, q) {
+    const src = actx.createBufferSource();
+    src.buffer = noiseBuf;
+    const f = actx.createBiquadFilter();
+    f.type = "highpass"; f.frequency.value = freq; f.Q.value = q || 0.8;
+    const g = actx.createGain();
+    g.gain.setValueAtTime(peak, time);
+    g.gain.exponentialRampToValueAtTime(0.001, time + dur);
+    src.connect(f); f.connect(g); g.connect(master);
+    src.start(time); src.stop(time + dur + 0.02);
+  }
+
+  function scheduleStep(s, time) {
+    // 主旋律
+    const ev = leadAt[s];
+    if (ev) {
+      lastMidi = ev.m;
+      tone(ev.m, time, ev.len * STEP * 0.92, "square", 0.16, true);
+      // 高八度极轻叠加，模拟 FC 双声道亮度
+      tone(ev.m + 12, time, ev.len * STEP * 0.5, "square", 0.035, false);
+    }
+    // 贝斯：每拍一个，跟随当前旋律音低两个八度
+    if (s % 4 === 0) {
+      tone(lastMidi - 24, time, STEP * 3.2, "triangle", 0.20, false);
+      kick(time, s % 16 === 0 ? 0.30 : 0.20);
+    }
+    // 反拍踩镲
+    if (s % 2 === 1) noiseHit(time, 0.04, 0.05, 6000, 1.2);
+    // 第 3 拍军鼓噪声
+    if (s % 16 === 8) noiseHit(time, 0.12, 0.10, 1800, 0.7);
+  }
+
+  function loop() {
+    if (!actx) return;
+    // 后台挂起后不追补一大串音符，直接对齐当前时间
+    if (nextTime < actx.currentTime - 0.25) nextTime = actx.currentTime + 0.05;
+    while (nextTime < actx.currentTime + 0.18) {
+      scheduleStep(step, nextTime);
+      nextTime += STEP;
+      step = (step + 1) % LOOP_STEPS;
+    }
+  }
+
+  return {
+    start() {
+      if (!ensure()) return;
+      if (actx.state === "suspended") actx.resume();
+      master.gain.cancelScheduledValues(actx.currentTime);
+      master.gain.setTargetAtTime(0.9, actx.currentTime, 0.08);
+      if (timer) return;
+      nextTime = actx.currentTime + 0.08;
+      timer = setInterval(loop, 30);
+    },
+    stop() {
+      if (timer) { clearInterval(timer); timer = null; }
+      if (actx) {
+        master.gain.cancelScheduledValues(actx.currentTime);
+        master.gain.setTargetAtTime(0, actx.currentTime, 0.06);
+      }
+    },
+    get running() { return !!timer; }
+  };
+})();
+
+let musicOn = true;
+const musicBtn = document.getElementById("musicBtn");
+function renderMusicBtn() {
+  musicBtn.textContent = musicOn ? "♪ MUSIC ON" : "♪ MUSIC OFF";
+  musicBtn.classList.toggle("off", !musicOn);
+}
+musicBtn.addEventListener("pointerdown", e => e.stopPropagation());
+musicBtn.addEventListener("click", e => {
+  e.stopPropagation();
+  musicOn = !musicOn;
+  if (musicOn) BGM.start(); else BGM.stop();
+  renderMusicBtn();
+});
+// 首次点击 / 按键即开始（满足浏览器手势要求）
+canvas.addEventListener("pointerdown", () => { if (musicOn) BGM.start(); }, { passive: true });
+window.addEventListener("keydown", () => { if (musicOn) BGM.start(); }, { passive: true });
+renderMusicBtn();
 
 requestAnimationFrame(frame);
 </script>
