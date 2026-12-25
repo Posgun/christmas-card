@@ -1,0 +1,1589 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<meta http-equiv="Expires" content="0">
+<title>MERRY CHRISTMAS lulu · ASCII</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #04070c; overflow: hidden;
+    font-family: Consolas, Menlo, "DejaVu Sans Mono", "Courier New", monospace;
+  }
+  #stage { display: block; width: 100vw; height: 100vh; cursor: grab; touch-action: none; }
+  #stage.dragging { cursor: grabbing; }
+  #vignette {
+    position: fixed; inset: 0; pointer-events: none;
+    background:
+      radial-gradient(ellipse 75% 65% at 50% 46%, rgba(0,0,0,0) 55%, rgba(0,0,0,0.55) 100%);
+  }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div id="vignette"></div>
+<script>
+"use strict";
+
+/* ============================================================
+ * ASCII Christmas Tree —— JS/Canvas 复刻版
+ * 参考视频 @dwcminh.ascii christmas_tree.py 的视觉与时间线：
+ * 生长 → 彩球 pop → 灯串点亮 → 礼物盒 → 树顶星爆发 → 祝福打字
+ * 操作：Space 暂停 / R 重播 / S 截图 / 拖拽旋转 / 滚轮缩放
+ * ============================================================ */
+
+const TAU = Math.PI * 2;
+const DEG = 180 / Math.PI;
+
+// ---------- 确定性随机 ----------
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const clamp = (v, a, b) => v < a ? a : (v > b ? b : v);
+const lerp  = (a, b, t) => a + (b - a) * t;
+function smoothstep(e0, e1, x) {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+function easeOutBack(p) {
+  const c1 = 1.70158, c3 = c1 + 1;
+  return 1 + c3 * Math.pow(p - 1, 3) + c1 * Math.pow(p - 1, 2);
+}
+// 近似高斯
+function gauss(rng) {
+  return (rng() + rng() + rng() + rng() - 2) * 1.15;
+}
+
+// ---------- 时间线（秒） ----------
+const T_GROW    = [0.8, 5.6];  // 树自下而上生长
+const T_GARLAND = [6.6, 8.2];  // 金色螺旋彩条沿树身垂落
+const T_BALLS   = [7.0, 9.4];  // 彩球弹出
+const T_LIGHTS  = [7.4, 11.0]; // 灯串随机点亮
+const T_GIFTS   = [10.2, 12.6];// 礼物盒出现
+const T_STAR    = 11.6;        // 树顶星点亮爆发
+const T_MSG     = 13.9;        // 祝福文字开始打字（视频 13.9s 出 M）
+const T_TYPE_CPS = 10;         // 打字机速度：字符/秒
+const T_TREE_HOLD = 5.0;       // 祝福文字打完后，圣诞树完整停留 5s 再切场
+const ROT_SPEED = 17.8 / DEG;  // 约 17.8°/s（与视频一致）
+
+// ---------- 场景串联：圣诞树结束后进入玫瑰花束 ----------
+// T_TREE_END 在 MESSAGE 定义后按「打字完成 + T_TREE_HOLD」重算
+let T_TREE_END = 20.0;
+const T_ROSE_AUTO = 30.0;      // 玫瑰停留足够久后无人操作则整体循环
+
+// 玫瑰场景局部时间线（roseT）
+const R_GROW   = [0.2, 4.2];   // 叶丛 / 茎 / 包装生长
+const R_PAPER  = [1.4, 4.6];   // 包装纸与丝带
+const R_OPEN_D = 1.15;         // 单朵玫瑰开放时长
+const R_START0 = 4.6;          // 第一朵开始开放
+const R_START_K = 0.55;        // 逐朵错峰
+const R_MSG    = 13.8;         // FOR YOU 打字
+const R_FALL   = 15.2;         // 开始落瓣
+const R_FALL_PERIOD = 6.0;
+const R_NFALL  = 18;
+
+// ---------- 世界常量 ----------
+const GROUND = 0;
+const Y0 = 0.52;
+const Y1 = 3.2;
+const CAM = 6.0;
+const LIGHT_DIR = norm3(-0.45, 0.78, 0.55);
+
+function envelope(y) {
+  const u = clamp((y - Y0) / (Y1 - Y0), 0, 1);
+  return 1.52 * Math.pow(1 - u, 0.9) * (1 - 0.04 * u);
+}
+function growTime(y) {
+  return T_GROW[0] + (T_GROW[1] - T_GROW[0]) *
+    clamp((y - GROUND) / (Y1 - GROUND), 0, 1);
+}
+function norm3(x, y, z) {
+  const l = Math.hypot(x, y, z) || 1;
+  return [x / l, y / l, z / l];
+}
+
+// ---------- 调色板（索引即颜色档） ----------
+const PAL = [
+  // 0-5 枝叶（源码 green ≈ (0.10,0.48,0.18)+(0.12,0.38,0.40)*rnd，偏青亮）
+  [ 10, 42, 22], [ 16, 84, 40], [ 26,128, 56], [ 44,176, 86], [ 96,224,150], [206,250,224],
+  // 6-7 内层暗锥
+  [  8, 28, 15], [ 13, 48, 25],
+  // 8-10 树干
+  [ 51, 32, 15], [ 92, 58, 30], [138, 90, 46],
+  // 11-13 红
+  [110, 18, 18], [184, 38, 38], [255,106, 94],
+  // 14-17 金
+  [122, 79, 20], [201,138, 36], [242,193, 78], [255,240,184],
+  // 18-20 绿盒 / GREEN_BOX
+  [ 15, 61, 34], [ 28,122, 67], [ 79,209,131],
+  // 21-23 蓝盒
+  [ 26, 50,117], [ 63,111,224], [157,185,255],
+  // 24-25 银白丝带 / 银球
+  [139,149,168], [230,236,245],
+  // 26-28 暖灯
+  [201,106, 30], [255,180, 94], [255,230,184],
+  // 29-30 冷灯
+  [159,182,232], [255,255,255],
+  // 31-33 地面（暗蓝灰透视虚线，隐入背景）
+  [ 26, 32, 48], [ 38, 46, 68], [ 56, 66, 92],
+  // 34-35 树顶星
+  [255,215,106], [255,246,216],
+  // 36 积雪冷白
+  [226,238,255],
+  // 37-41 玫瑰花瓣（酒红→红→亮红→粉→高光）
+  [ 96, 14, 30], [140, 22, 44], [186, 34, 60], [224, 74,102], [255,158,176],
+  // 42-44 包装纸（暗暖金棕）
+  [ 58, 42, 24], [ 96, 70, 38], [140,104, 58],
+  // 45 玫瑰叶深绿高光 / 46 茎
+  [ 46,150, 82], [ 34,110, 58]
+];
+const RAMP = {
+  pine:  [0,1,2,3,4,5],
+  inner: [6,7],
+  trunk: [8,9,10],
+  red:   [11,12,13],
+  gold:  [14,15,16,17],
+  gbox:  [18,19,20],
+  blue:  [21,22,23],
+  silver:[24,25],
+  warm:  [26,27,28],
+  cool:  [29,30],
+  ground:[31,32,33],
+  star:  [34,35],
+  snow:  [36],
+  rose:  [37,38,39,40,41],
+  paper: [42,43,44],
+  rleaf: [1,2,3,45],
+  stem:  [46,2,45]
+};
+const css = i => `rgb(${PAL[i][0]},${PAL[i][1]},${PAL[i][2]})`;
+
+// 材质枚举
+const M = { PINE:0, INNER:1, TRUNK:2, BALL:3, LIGHT:4, GIFT:5, GARLAND:6 };
+
+// 字符集
+const CH = {
+  pineIn:  ["#","%","&","&","#","%"],
+  pineMid: ["%","&","W","X","#","W","%"],
+  pineTip: ["V","X","%","&","W","~","+","^","X"],
+  snow:    ["*","+","'","#","."],
+  inner:   ["#","%","&"],
+  trunk:   ["#","W","|","#"],
+  ball:    ["@","O","0","Q"],
+  gift:    ["#","%","&","X"],
+  ribbon:  ["=","#","@"],
+  bow:     ["@","o","*"],
+  light:   ["o","O","*"],
+  garland: ["=","~","-","o"]
+};
+function pick(rng, arr) { return arr[(rng() * arr.length) | 0]; }
+
+/* ============================================================
+ * 几何构建（固定随机种子，R 重播形状一致）
+ * 点字段：w 静态世界坐标 / c pop 中心 / n 法线 / m 材质
+ *         ch 字符 / t0 出现时刻 / ph 随机相位 / sd 随机种子
+ * ============================================================ */
+const pts = [];
+const lightT0 = [];
+
+function addPoint(x, y, z, nx, ny, nz, m, ch, t0, ph, cx, cy, cz) {
+  pts.push({
+    x, y, z,
+    cx: cx === undefined ? x : cx,
+    cy: cy === undefined ? y : cy,
+    cz: cz === undefined ? z : cz,
+    nx, ny, nz, m,
+    ch: typeof ch === "string" ? ch.charCodeAt(0) : ch,
+    t0,
+    ph: ph === undefined ? 0 : ph,
+    sd: Math.random() // 仅用于稳定的逐点变化（构建期已用独立 rng，这里只做相位）
+  });
+  return pts[pts.length - 1];
+}
+
+function fibSphere(n) {
+  const out = [];
+  const ga = Math.PI * (3 - Math.sqrt(5));
+  for (let i = 0; i < n; i++) {
+    const y = 1 - (i / (n - 1)) * 2;
+    const r = Math.sqrt(1 - y * y);
+    const a = ga * i;
+    out.push([Math.cos(a) * r, y, Math.sin(a) * r]);
+  }
+  return out;
+}
+
+function buildTree() {
+  const rng = mulberry32(7);
+
+  // ---- 枝叶：24 层下垂枝轮 ----
+  const tips = [];
+  const layers = 24;
+  for (let i = 0; i < layers; i++) {
+    const y = lerp(Y0 + 0.02, Y1 - 0.06, i / (layers - 1));
+    const u = (y - Y0) / (Y1 - Y0);
+    const R = envelope(y) + 0.05;
+    const nb = (6 + 12 * (1 - u)) | 0;
+    for (let b = 0; b < nb; b++) {
+      const a = TAU * (b + 0.5 * rng()) / nb + i * 0.77;
+      const L = R * lerp(0.88, 1.10, rng());
+      const n = (24 + 215 * L) | 0;
+      const d = [Math.cos(a), 0, Math.sin(a)];
+      const side = [-Math.sin(a), 0, Math.cos(a)];
+      for (let k = 0; k < n; k++) {
+        const s = Math.pow(rng(), 0.65);
+        const tl = 0.93 * L * s;
+        let px = d[0] * tl;
+        let py = y + 0.06 * tl - 0.22 * tl * tl;
+        let pz = d[2] * tl;
+        const spread = (0.035 + 0.12 * s) * gauss(rng);
+        px += side[0] * spread + d[0] * gauss(rng) * 0.025;
+        pz += side[2] * spread + d[2] * gauss(rng) * 0.025;
+        py += gauss(rng) * (0.025 + 0.06 * s);
+
+        // 法线：枝端下垂、向外
+        const nrm = norm3(
+          d[0] * 0.55 + side[0] * gauss(rng) * 0.35,
+          0.30 - 0.75 * s + gauss(rng) * 0.15,
+          d[2] * 0.55 + side[2] * gauss(rng) * 0.35
+        );
+        let ch;
+        if (s < 0.40) ch = pick(rng, CH.pineIn);
+        else if (s < 0.85) ch = pick(rng, CH.pineMid);
+        else ch = pick(rng, CH.pineTip);
+
+        // 积雪：枝梢、朝上的面随机挂白（源码 snow 判定）
+        const snow = (s > 0.5) && (rng() < 0.06 * s) && (nrm[1] > 0.5);
+        if (snow) ch = pick(rng, CH.snow);
+
+        const p = addPoint(px, py, pz, nrm[0], nrm[1], nrm[2],
+          M.PINE, ch, growTime(y) + 0.45 * s + rng() * 0.12, rng() * TAU);
+        p.ao = (0.30 + 0.70 * Math.pow(s, 1.3)) * (0.75 + rng() * 0.35);
+        p.snow = snow;
+
+        if (k === n - 1) tips.push([px, py, pz]);
+      }
+    }
+  }
+
+  // ---- 浓密内锥 / 叶面基底：填满枝条间隙，防止透视穿帮 ----
+  {
+    const m = 9500;
+    for (let i = 0; i < m; i++) {
+      const y = Y0 + (Y1 - 0.06 - Y0) * rng();
+      const phi = rng() * TAU;
+      const r = (0.86 + 0.1 * rng()) * envelope(y);
+      const nx = Math.cos(phi), nz = Math.sin(phi);
+      const p = addPoint(nx * r, y + gauss(rng) * 0.03, nz * r,
+        nx, 0.35, nz,
+        M.INNER, pick(rng, CH.pineIn), growTime(y) + rng() * 0.25, rng() * TAU);
+      p.ao = 0.7 + 0.3 * rng();
+    }
+  }
+
+  // ---- 树干 ----
+  {
+    const m = 1200;
+    for (let i = 0; i < m; i++) {
+      const y = GROUND + rng() * (Y0 + 0.1 - GROUND);
+      const phi = rng() * TAU;
+      const nx = Math.cos(phi), nz = Math.sin(phi);
+      const bark = 0.75 + 0.25 * Math.sign(Math.sin(phi * 30 + y * 5));
+      const p = addPoint(nx * 0.09, y, nz * 0.09, nx, 0, nz,
+        M.TRUNK, pick(rng, CH.trunk), T_GROW[0] * 0.5 + y * 0.4, rng() * TAU);
+      p.bark = bark;
+    }
+  }
+
+  // ---- 彩球 baubles：以红为主，少量金、银（源码 34 个、fib(160)） ----
+  const sphere = fibSphere(46);
+  const ballCount = 34;
+  for (let k = 0; k < ballCount; k++) {
+    const u = (k + rng()) / ballCount;
+    const y = Y0 + 0.08 + u * (Y1 - Y0 - 0.38);
+    const a = k * 2.39996 + rng() * 0.4;
+    const rad = 0.052 + 0.030 * (1 - u);
+    const c = [
+      Math.cos(a) * envelope(y) * 0.98,
+      y - 0.02,
+      Math.sin(a) * envelope(y) * 0.98
+    ];
+    const t0 = T_BALLS[0] + rng() * (T_BALLS[1] - T_BALLS[0]);
+    const roll = rng();
+    const kind = roll < 0.66 ? "red" : (roll < 0.86 ? "gold" : "silver");
+    for (const s of sphere) {
+      const bp = addPoint(
+        c[0] + s[0] * rad, c[1] + s[1] * rad, c[2] + s[2] * rad,
+        s[0], s[1], s[2],
+        M.BALL, pick(rng, CH.ball), t0, rng() * TAU,
+        c[0], c[1], c[2]
+      );
+      bp.ballKind = kind;
+    }
+  }
+
+  // ---- 金色螺旋彩条 tinsel garland：3.6 圈、垂坠 swag、沿程出现 ----
+  {
+    const SEG = 2600;
+    const TURNS = 3.6;
+    for (let i = 0; i < SEG; i++) {
+      const u = i / (SEG - 1);
+      const yg = Y0 + 0.15 + (Y1 - Y0 - 0.45) * u;
+      const ag = TAU * TURNS * u + 0.9;
+      const swag = -0.07 * Math.abs(Math.sin(ag * 2.5));
+      const rg = envelope(yg) + 0.07;
+      for (let rep = 0; rep < 3; rep++) {
+        const jx = gauss(rng) * 0.016, jy = gauss(rng) * 0.016, jz = gauss(rng) * 0.016;
+        const nx = Math.cos(ag) + gauss(rng) * 0.6;
+        const nz = Math.sin(ag) + gauss(rng) * 0.6;
+        const p = addPoint(
+          Math.cos(ag) * rg + jx, yg + swag + jy, Math.sin(ag) * rg + jz,
+          nx, 1, nz,
+          M.GARLAND, pick(rng, CH.garland),
+          T_GARLAND[0] + u * (T_GARLAND[1] - T_GARLAND[0]) + rng() * 0.1,
+          rng() * TAU
+        );
+        p.u = u;
+      }
+    }
+  }
+
+  // ---- 枝尖灯串（170 盏，每盏一个发光字符） ----
+  const pickN = Math.min(170, tips.length);
+  const chosen = new Set();
+  while (chosen.size < pickN) chosen.add((rng() * tips.length) | 0);
+  for (const idx of chosen) {
+    const c = tips[idx];
+    const t0 = T_LIGHTS[0] + rng() * (T_LIGHTS[1] - T_LIGHTS[0]);
+    lightT0.push(t0);
+    const warm = rng() < 0.8;
+    const phase = rng() * TAU;
+    const freq = 1.2 + rng() * 2.2;
+    const p = addPoint(
+      c[0], c[1], c[2], 0, 1, 0,
+      M.LIGHT, pick(rng, CH.light), t0, phase,
+      c[0], c[1], c[2]
+    );
+    p.warm = warm;
+    p.freq = freq;
+  }
+
+  // ---- 礼物盒 ----
+  // (角度, 距离, 宽, 高, 深, 自转, 盒身 ramp, 丝带 ramp)
+  const gifts = [
+    [0.3, 1.42, 0.36, 0.28, 0.33,  0.4, RAMP.red,    RAMP.gold],
+    [1.5, 1.52, 0.31, 0.35, 0.31, -0.3, RAMP.gold,   RAMP.red],
+    [2.6, 1.38, 0.40, 0.21, 0.31,  1.0, RAMP.gold,   RAMP.red],
+    [3.7, 1.48, 0.29, 0.30, 0.29, -0.7, RAMP.blue,   RAMP.silver],
+    [4.7, 1.40, 0.36, 0.26, 0.36,  0.1, RAMP.gbox,   RAMP.red],
+    [5.6, 1.55, 0.27, 0.23, 0.27,  0.8, RAMP.red,    RAMP.gold]
+  ];
+  gifts.forEach((g, gi) => buildGift(g, gi, rng));
+}
+
+function buildGift(g, gi, rng) {
+  const [a, dist, w, h, d, rot, bodyRamp, ribRamp] = g;
+  const cx = Math.cos(a) * dist;
+  const cz = Math.sin(a) * dist;
+  const cy = h / 2;
+  const cr = Math.cos(rot), sr = Math.sin(rot);
+  const t0 = T_GIFTS[0] + rng() * (T_GIFTS[1] - T_GIFTS[0]);
+
+  const toWorld = (lx, ly, lz) => [
+    cx + lx * cr + lz * sr,
+    ly,
+    cz - lx * sr + lz * cr
+  ];
+  const rotN = (nx, ny, nz) => [
+    nx * cr + nz * sr, ny, -nx * sr + nz * cr
+  ];
+
+  // 五个面（无底面），按面积加权
+  const faces = [
+    { area: w * d, n: [0, 1, 0] },                 // 顶
+    { area: h * d, n: [1, 0, 0] },                 // ±x
+    { area: h * d, n: [-1, 0, 0] },
+    { area: h * w, n: [0, 0, 1] },                 // ±z
+    { area: h * w, n: [0, 0, -1] }
+  ];
+  const totalArea = faces.reduce((s, f) => s + f.area, 0);
+  const count = (4200 * totalArea) | 0;
+
+  for (let i = 0; i < count; i++) {
+    const fr = rng();
+    let acc = 0, face = 0;
+    for (let f = 0; f < faces.length; f++) {
+      acc += faces[f].area / totalArea;
+      if (fr <= acc) { face = f; break; }
+    }
+    const fa = rng() - 0.5, fb = rng() - 0.5;
+    let lx, ly, lz, nx, ny, nz, ribbon = false;
+
+    if (face === 0) { // 顶
+      lx = fa * w; lz = fb * d; ly = h;
+      nx = 0; ny = 1; nz = 0;
+      ribbon = Math.abs(lx) < 0.022 || Math.abs(lz) < 0.022;
+    } else if (face === 1) { // +x
+      lx = w / 2; ly = (fb + 0.5) * h; lz = fa * d;
+      nx = 1; ny = 0; nz = 0;
+      ribbon = Math.abs(lz) < 0.022;
+    } else if (face === 2) { // -x
+      lx = -w / 2; ly = (fb + 0.5) * h; lz = fa * d;
+      nx = -1; ny = 0; nz = 0;
+      ribbon = Math.abs(lz) < 0.022;
+    } else if (face === 3) { // +z
+      lz = d / 2; ly = (fb + 0.5) * h; lx = fa * w;
+      nx = 0; ny = 0; nz = 1;
+      ribbon = Math.abs(lx) < 0.022;
+    } else { // -z
+      lz = -d / 2; ly = (fb + 0.5) * h; lx = fa * w;
+      nx = 0; ny = 0; nz = -1;
+      ribbon = Math.abs(lx) < 0.022;
+    }
+
+    const wp = toWorld(lx, ly, lz);
+    const wn = rotN(nx, ny, nz);
+    const p = addPoint(
+      wp[0], wp[1], wp[2], wn[0], wn[1], wn[2],
+      M.GIFT,
+      ribbon ? pick(rng, CH.ribbon) : pick(rng, CH.gift),
+      t0 + rng() * 0.15, rng() * TAU,
+      cx, cy, cz
+    );
+    p.ramp = ribbon ? ribRamp : bodyRamp;
+    p.ribbon = ribbon;
+  }
+
+  // 顶部蝴蝶结：两个环 + 结
+  const bowY = h + 0.035;
+  for (let side = -1; side <= 1; side += 2) {
+    for (let i = 0; i < 26; i++) {
+      const a = (i / 26) * TAU;
+      const lx = side * 0.055 + Math.cos(a) * 0.05;
+      const lz = Math.sin(a) * 0.032;
+      const ly = bowY + Math.abs(Math.sin(a)) * 0.028;
+      const wp = toWorld(lx, ly, lz);
+      const wn = rotN(Math.cos(a), 0.6, Math.sin(a));
+      addPoint(wp[0], wp[1], wp[2], wn[0], wn[1], wn[2],
+        M.GIFT, pick(rng, CH.bow), t0 + 0.1, rng() * TAU, cx, cy, cz
+      ).ramp = ribRamp;
+    }
+  }
+  for (let i = 0; i < 10; i++) {
+    const wp = toWorld((rng() - 0.5) * 0.04, bowY + rng() * 0.03, (rng() - 0.5) * 0.04);
+    addPoint(wp[0], wp[1], wp[2], 0, 1, 0,
+      M.GIFT, "@", t0 + 0.12, rng() * TAU, cx, cy, cz).ramp = ribRamp;
+  }
+}
+
+buildTree();
+
+/* ============================================================
+ * 背景：闪烁星空 + 水平雪面纹理（屏幕空间）
+ * ============================================================ */
+const rngBg = mulberry32(20261225);
+const stars = [];
+for (let i = 0; i < 230; i++) {
+  stars.push({
+    fx: rngBg(), fy: rngBg() * 0.92,
+    ch: rngBg() < 0.55 ? "+" : (rngBg() < 0.7 ? "." : "*"),
+    ph: rngBg() * TAU, sp: 0.6 + rngBg() * 2.2,
+    big: rngBg() < 0.08
+  });
+}
+// 透视雪面：fr=0 为远处地平线（密、点字符），fr=1 为镜头前（疏、长横）
+const ground = [];
+for (let i = 0; i < 2400; i++) {
+  const fr = Math.pow(rngBg(), 1.7);
+  ground.push({
+    fx: rngBg(), fr,
+    ch: fr < 0.33 ? "." : (fr < 0.72 ? "-" : (rngBg() < 0.5 ? "=" : "-")),
+    ph: rngBg() * TAU,
+    sp: 0.4 + rngBg() * 1.2
+  });
+}
+
+/* ============================================================
+ * Canvas / 网格
+ * ============================================================ */
+const canvas = document.getElementById("stage");
+const ctx = canvas.getContext("2d");
+let W = 0, H = 0, DPR = 1;
+let fontSize = 13, cw = 8, ch = 15;
+let U = 14;                           // UI 基准单位（原版 CH=14 缩放），HUD/大字用
+let cols = 0, rows = 0;
+let OX = 0, GY = 0, WS = 100;
+
+// ASCII 逻辑网格行数：高于原版 74，用更细的字符把图像做密
+const GRID_N = 116;
+
+let depthBuf, charBuf, colBuf, glowBuf;
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 1.75);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = (W * DPR) | 0;
+  canvas.height = (H * DPR) | 0;
+  canvas.style.width = W + "px";
+  canvas.style.height = H + "px";
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+  // U 还原原版 CH=14 的界面尺度；ch 是更密的 ASCII 网格行高
+  U = H / 74;
+  ch = H / GRID_N;
+  fontSize = ch * 1.12;
+  ctx.font = `${fontSize}px Consolas, Menlo, monospace`;
+  cw = ctx.measureText("M").width || ch * (9 / 14);
+
+  cols = Math.ceil(W / cw) + 1;
+  rows = Math.ceil(H / ch) + 1;
+  depthBuf = new Float32Array(cols * rows);
+  charBuf  = new Uint16Array(cols * rows);
+  colBuf   = new Uint8Array(cols * rows);
+  glowBuf  = new Float32Array(cols * rows);
+
+  OX = W / 2;
+  GY = H * (60 / 74);                 // 地面线约在第 60 行
+  WS = Math.min(H * (17.6 / 74), (W * 0.94) / 3.7);
+}
+window.addEventListener("resize", resize);
+resize();
+
+/* ============================================================
+ * 交互
+ * ============================================================ */
+let paused = false;
+let userRot = 0;
+let zoom = 1;
+let dragging = false, lastX = 0, dragVel = 0;
+let downX = 0, downY = 0, downT = 0, downMoved = false;
+
+// 点击屏幕：从头重新播放（拖拽旋转不算点击）
+function replay() {
+  simT = 0;
+  userRot = 0;
+  zoom = 1;
+  dragVel = 0;
+  paused = false;
+}
+
+canvas.addEventListener("pointerdown", e => {
+  dragging = true; lastX = e.clientX; dragVel = 0;
+  downX = e.clientX; downY = e.clientY; downT = performance.now(); downMoved = false;
+  canvas.classList.add("dragging");
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", e => {
+  if (!dragging) return;
+  const dx = e.clientX - lastX;
+  lastX = e.clientX;
+  if (Math.abs(e.clientX - downX) + Math.abs(e.clientY - downY) > 8) downMoved = true;
+  userRot += dx * 0.006;
+  dragVel = dx * 0.006;
+});
+function endDrag() {
+  dragging = false;
+  canvas.classList.remove("dragging");
+}
+canvas.addEventListener("pointerup", e => {
+  const isTap = !downMoved && performance.now() - downT < 450;
+  endDrag();
+  if (isTap) replay();
+});
+canvas.addEventListener("pointercancel", endDrag);
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  zoom = clamp(zoom * (e.deltaY < 0 ? 1.06 : 0.94), 0.75, 1.35);
+}, { passive: false });
+
+let simT = 0;
+window.addEventListener("keydown", e => {
+  if (e.code === "Space") { e.preventDefault(); paused = !paused; }
+  else if (e.key === "r" || e.key === "R") { simT = 0; userRot = 0; zoom = 1; }
+  else if (e.key === "s" || e.key === "S") {
+    const a = document.createElement("a");
+    a.download = "ascii-christmas-tree.png";
+    a.href = canvas.toDataURL("image/png");
+    a.click();
+  }
+});
+
+// 支持 ?t=20 直接跳到某时刻、?pause=1 定格（便于预览/截图/分享）
+const urlParams = new URLSearchParams(location.search);
+const jumpT = parseFloat(urlParams.get("t"));
+if (isFinite(jumpT) && jumpT > 0) simT = jumpT;
+if (urlParams.get("pause") === "1") paused = true;
+
+/* ============================================================
+ * 每帧渲染
+ * ============================================================ */
+const MONO = 'Consolas, Menlo, "DejaVu Sans Mono", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", "Courier New", monospace';
+// 圣诞树祝福文字（打字机逐字出现）
+const MESSAGE = "MERRY CHRISTMAS lulu";
+const SIGN_TEXT = "jvjv";
+// 打字完成后停留 5s 再进入玫瑰场景
+T_TREE_END = T_MSG + MESSAGE.length / T_TYPE_CPS + T_TREE_HOLD;
+
+// 全角字符（中文/中文标点）占 1em，西文约 0.58em，空格更窄
+function isWideChar(c) {
+  return c.charCodeAt(0) > 0x2e7f;
+}
+function charAdv(c, em) {
+  if (c === " ") return em * 0.55;
+  return isWideChar(c) ? em : em * 0.6;
+}
+// 返回逐字宽度、前缀累计宽度与总宽，供中英文混排居中/清除带使用
+function textLayout(text, em) {
+  const chars = Array.from(text);
+  const advs = chars.map(c => charAdv(c, em));
+  const prefix = new Array(chars.length + 1);
+  prefix[0] = 0;
+  for (let i = 0; i < chars.length; i++) prefix[i + 1] = prefix[i] + advs[i];
+  return { chars, advs, prefix, totalW: prefix[chars.length] };
+}
+
+function put(col, row, d, chCode, ci, glow) {
+  if (col < 0 || row < 0 || col >= cols || row >= rows) return;
+  const idx = row * cols + col;
+  if (d > depthBuf[idx]) {
+    depthBuf[idx] = d;
+    charBuf[idx] = chCode;
+    colBuf[idx] = ci;
+    glowBuf[idx] = glow || 0;
+  }
+}
+
+let lettersShown = 0;
+let lightsOn = 0;
+
+/* ============================================================
+ * 玫瑰花束场景（视频后半段 rose_bouquet.py 的近似复刻）
+ * 19 朵依次绽放的玫瑰 + 叶丛穹顶 + 茎 + 包装纸/金丝带，
+ * 开花火花、循环落瓣、十字星芒、心跳 FOR YOU。
+ * ============================================================ */
+const N_ROSES = 19;
+const RDOME = [0, 1.50, 0];
+const RDOME_R = 1.00;
+const RWAIST_Y = 0.30;   // 包装收腰 / 金丝带位置
+const RPAPER_TOP = 0.70; // 包装纸上沿（托住花团、遮住汇聚茎）
+const RPAPER_BOT = 0.04;
+const RBOTTOM_Y = -0.36; // 包装下方短茎末端
+const R_MSG_TEXT = "I LOVE YOU";
+
+function hashR(i, k) {
+  const x = Math.sin(i * 127.1 + k * 311.7) * 43758.5453;
+  return x - Math.floor(x);
+}
+
+function buildRoses() {
+  const rnd = mulberry32(7719);
+  const out = [];
+  const cosMax = -0.18;
+  for (let k = 0; k < N_ROSES; k++) {
+    const u = (k + 0.5) / N_ROSES;
+    const cy = 1 - (1 - cosMax) * u;
+    const rr = Math.sqrt(Math.max(0, 1 - cy * cy));
+    const phi = k * 2.39996323;
+    const d = [rr * Math.cos(phi), cy, rr * Math.sin(phi)];
+    // 花头普遍转向镜头并略朝上，避免侧面花只露花背
+    let fx = d[0] * 0.35, fy = d[1] * 0.35 + 0.42, fz = d[2] * 0.35 + 0.88;
+    const fl = Math.hypot(fx, fy, fz);
+    const face = [fx / fl, fy / fl, fz / fl];
+    out.push({
+      d, face,
+      p: [RDOME[0] + d[0] * RDOME_R * 0.84,
+          RDOME[1] + d[1] * RDOME_R * 0.84,
+          RDOME[2] + d[2] * RDOME_R * 0.84],
+      size: 0.215 + 0.06 * rnd(),
+      start: R_START0 + k * R_START_K + rnd() * 0.18,
+      ph: rnd() * TAU
+    });
+  }
+  return out;
+}
+const ROSES = buildRoses();
+
+// 玫瑰静态点：叶丛 / 茎 / 包装纸 / 丝带
+const RP = [];
+function addRP(x, y, z, nx, ny, nz, kind, ch, t0, ph) {
+  RP.push({ x, y, z, nx, ny, nz, kind,
+    ch: typeof ch === "string" ? ch.charCodeAt(0) : ch,
+    t0, ph: ph || 0 });
+}
+
+function buildRoseStatic() {
+  const rnd = mulberry32(4242);
+
+  // 深绿叶丛穹顶（foliage）
+  const NT = 28, NA = 124;
+  for (let it = 0; it < NT; it++) {
+    const tilt = 0.05 + (1.25 - 0.05) * it / (NT - 1);
+    for (let ia = 0; ia < NA; ia++) {
+      const a = ia / NA * TAU;
+      const r = 0.60 + 0.012 * Math.sin(7 * a + 14 * tilt) + (rnd() - 0.5) * 0.02;
+      const st = Math.sin(tilt), ct = Math.cos(tilt);
+      const x = RDOME[0] + r * st * Math.cos(a);
+      const y = RDOME[1] + r * ct;
+      const z = RDOME[2] + r * st * Math.sin(a);
+      const t0 = R_GROW[0] + (R_GROW[1] - R_GROW[0]) * tilt / 1.25;
+      addRP(x, y, z, st * Math.cos(a), ct, st * Math.sin(a),
+        "leaf", pick(rnd, ["8", "&", "%", "#", "8"]), t0 + rnd() * 0.15, rnd() * TAU);
+    }
+  }
+
+  // 每朵花到包装腰的茎（强向中轴聚拢；下段会被包装纸遮住）
+  for (let k = 0; k < N_ROSES; k++) {
+    const R = ROSES[k];
+    const sx = R.p[0] - R.d[0] * 0.10, sy = R.p[1] - R.d[1] * 0.10, sz = R.p[2] - R.d[2] * 0.10;
+    for (let i = 0; i <= 18; i++) {
+      const u = i / 18;
+      const iu = 1 - u;
+      const gather = Math.pow(u, 0.72);
+      const x = sx * (1 - gather);
+      const y = iu * sy + u * RWAIST_Y;
+      const z = sz * (1 - gather);
+      addRP(x, y, z, 0.2, 0.3, 0.9, "stem",
+        pick(rnd, ["|", "|", "/", "\\"]), R_GROW[0] + u * (R_GROW[1] - R_GROW[0]) * 0.8, rnd() * TAU);
+    }
+  }
+  // 包装下方露出的一小束短茎
+  for (let k = 0; k < 7; k++) {
+    const a = k / 7 * TAU;
+    for (let i = 0; i <= 10; i++) {
+      const u = i / 10;
+      const y = RPAPER_BOT - u * (RPAPER_BOT - RBOTTOM_Y);
+      const r = 0.05 * (1 - 0.4 * u);
+      addRP(Math.cos(a) * r + (rnd() - 0.5) * 0.01, y, Math.sin(a) * r,
+        Math.cos(a), 0.2, Math.sin(a), "stem",
+        pick(rnd, ["|", "/", "\\"]), R_GROW[1] * 0.7 + u * 0.4, rnd() * TAU);
+    }
+  }
+
+  // 包装纸：下口微敞、腰部收紧、上口外敞托住花团
+  const NV = 18, NAP = 128;
+  const waistV = (RWAIST_Y - RPAPER_BOT) / (RPAPER_TOP - RPAPER_BOT);
+  for (let iv = 0; iv < NV; iv++) {
+    const v = iv / (NV - 1);
+    const y = RPAPER_BOT + (RPAPER_TOP - RPAPER_BOT) * v;
+    let r;
+    if (v < waistV) {
+      const u = v / waistV;
+      r = 0.115 - 0.028 * u;                 // 下口 → 腰
+    } else {
+      const u = (v - waistV) / (1 - waistV);
+      r = 0.087 + 0.30 * Math.pow(u, 1.5);  // 腰 → 外敞上口
+    }
+    for (let ia = 0; ia < NAP; ia++) {
+      const a = ia / NAP * TAU;
+      const wrap = (1 + Math.cos(a)) / 2; // 0 背面 .. 1 正面
+      const rim = v > 0.965;
+      const fold = 0.012 * Math.sin(a * 9 + v * 4);
+      const t0 = R_PAPER[0] + (R_PAPER[1] - R_PAPER[0]) * (0.55 * wrap + 0.45 * v);
+      addRP((r + fold) * Math.sin(a), y, (r + fold) * Math.cos(a),
+        Math.sin(a), 0.12, Math.cos(a),
+        rim ? "rim" : "paper",
+        rim ? pick(rnd, ["=", "-", "#"]) : pick(rnd, ["%", "#", "X", "&"]),
+        t0, rnd() * TAU);
+    }
+  }
+
+  // 花托叶裙：包装上口与花团之间的一圈下垂萼片/密叶，遮住汇聚茎
+  for (let iv = 0; iv < 12; iv++) {
+    const v = iv / 11;
+    const y = 0.40 + 0.36 * v;
+    const r = 0.10 + 0.32 * Math.pow(v, 1.3);
+    for (let ia = 0; ia < 96; ia++) {
+      const a = ia / 96 * TAU + (iv % 2) * 0.04;
+      const droop = -0.03 * Math.abs(Math.sin(a * 5));
+      addRP(r * Math.sin(a), y + droop, r * Math.cos(a),
+        Math.sin(a), 0.55, Math.cos(a), "leaf",
+        pick(rnd, ["8", "&", "%", "#"]),
+        R_GROW[1] * 0.55 + v * 0.5 + rnd() * 0.2, rnd() * TAU);
+    }
+  }
+
+  // 金色丝带：腰环
+  for (let iy = 0; iy < 4; iy++) {
+    const y = RWAIST_Y - 0.02 + iy * 0.014;
+    for (let ia = 0; ia < 150; ia++) {
+      const a = ia / 150 * TAU;
+      addRP(0.096 * Math.sin(a), y, 0.096 * Math.cos(a),
+        Math.sin(a), 0.2, Math.cos(a), "ribbon",
+        pick(rnd, ["$", "S", "8", "="]), R_PAPER[1] + 0.15, rnd() * TAU);
+    }
+  }
+  // 前方蝴蝶结：两个环 + 结 + 两条飘带
+  const bz = 0.105;
+  for (const side of [-1, 1]) {
+    for (let i = 0; i < 26; i++) {
+      const a = i / 26 * TAU;
+      addRP(side * 0.05 + Math.cos(a) * 0.045 * side, RWAIST_Y + 0.01 + Math.sin(a) * 0.03,
+        bz + 0.01 * Math.cos(a), 0, 0.3, 1, "ribbon",
+        pick(rnd, ["$", "8", "S"]), R_PAPER[1] + 0.3, rnd() * TAU);
+    }
+  }
+  for (let i = 0; i < 14; i++) {
+    addRP((rnd() - 0.5) * 0.03, RWAIST_Y + (rnd() - 0.5) * 0.03, bz + 0.02,
+      0, 0, 1, "ribbon", "@", R_PAPER[1] + 0.32, rnd() * TAU);
+  }
+  for (const side of [-1, 1]) {
+    for (let i = 0; i < 12; i++) {
+      const u = i / 12;
+      addRP(side * (0.02 + 0.03 * u), RWAIST_Y - 0.02 - 0.16 * u, bz - 0.01 * u,
+        0, -0.4, 1, "ribbon", pick(rnd, ["$", "S", "|"]),
+        R_PAPER[1] + 0.35 + u * 0.2, rnd() * TAU);
+    }
+  }
+}
+buildRoseStatic();
+
+// 玫瑰星空（460 星 + 6 个十字芒）
+const R_STARS = [];
+(function () {
+  const rnd = mulberry32(21);
+  for (let i = 0; i < 460; i++) {
+    R_STARS.push({ fx: rnd(), fy: rnd() * 0.92, ph: rnd() * TAU, sp: 0.5 + rnd() * 1.4,
+      big: rnd() > 0.93, ch: rnd() < 0.5 ? "+" : (rnd() < 0.5 ? "." : "*") });
+  }
+})();
+const R_FLARES = [];
+(function () {
+  const rnd = mulberry32(99);
+  for (let i = 0; i < 6; i++) {
+    R_FLARES.push({ fx: 0.08 + rnd() * 0.84, fy: 0.06 + rnd() * 0.7, ph: rnd() * TAU, sp: 0.6 + rnd() });
+  }
+})();
+
+// 按明暗分级的密度字符：暗部细疏、亮部粗密，用字符笔画本身塑形
+const GLYPH = {
+  leaf0: [":", ";", "+", "="],
+  leaf1: ["%", "&", "#", "x"],
+  leaf2: ["8", "@", "%", "#"],
+  paper0: [".", ":", ";", "%"],
+  paper1: ["%", "#", "X", "&"],
+  paper2: ["#", "X", "@", "8"],
+  ribbon: ["$", "S", "8", "="],
+  stem: [":", ";", "|", "."],
+  rim: ["=", "-", "#"]
+};
+const PETAL_GLYPH = [
+  [":", ";", "+", "="],
+  ["o", "x", "%", "&"],
+  ["Q", "B", "0", "8"],
+  ["$", "8", "B", "#"],
+  ["$", "#", "@", "%"]
+];
+function glyphCode(set, seed) {
+  const idx = ((Math.abs(seed * 9973.1) | 0) + (seed < 0 ? 1 : 0)) % set.length;
+  return set[idx].charCodeAt(0);
+}
+
+function roseBasis(d) {
+  const up = Math.abs(d[1]) > 0.92 ? [1, 0, 0] : [0, 1, 0];
+  let rx = up[1] * d[2] - up[2] * d[1];
+  let ry = up[2] * d[0] - up[0] * d[2];
+  let rz = up[0] * d[1] - up[1] * d[0];
+  const rl = Math.hypot(rx, ry, rz) || 1;
+  rx /= rl; ry /= rl; rz /= rl;
+  return { rx, ry, rz,
+    ux: d[1] * rz - d[2] * ry, uy: d[2] * rx - d[0] * rz, uz: d[0] * ry - d[1] * rx };
+}
+
+// 玫瑰大字位置（世界点 BOTTOM_Y-0.28 的投影）
+function roseLayout2D() {
+  const rws = Math.min(H * (15.8 / 74), W * 0.88 / 2.7);
+  const rgy = H * 0.62;
+  return { rws, rgy, msgY: rgy - (RBOTTOM_Y - 0.26) * rws };
+}
+
+function roseMsgRect(rt, msgY) {
+  if (rt < R_MSG) return null;
+  const fs = U * 1.9;
+  const L = textLayout(R_MSG_TEXT, fs);
+  return { x0: OX - L.totalW / 2 - U * 2.5, x1: OX + L.totalW / 2 + U * 2.5,
+    y0: msgY - fs * 0.85, y1: msgY + U * 2.2 };
+}
+
+function flushGrid() {
+  const buckets = new Map();
+  const glowList = [];
+  let n = 0;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = `${fontSize}px ${MONO}`;
+  for (let idx = 0; idx < cols * rows; idx++) {
+    const code = charBuf[idx];
+    if (code === 32 || code === 0) continue;
+    n++;
+    if (glowBuf[idx] > 0.05) glowList.push(idx);
+    else {
+      const ci = colBuf[idx];
+      let arr = buckets.get(ci);
+      if (!arr) { arr = []; buckets.set(ci, arr); }
+      arr.push(idx);
+    }
+  }
+  for (const [ci, arr] of buckets) {
+    ctx.fillStyle = css(ci);
+    for (let q = 0; q < arr.length; q++) {
+      const idx = arr[q];
+      const c = idx % cols, r = (idx / cols) | 0;
+      ctx.fillText(String.fromCharCode(charBuf[idx]), (c + 0.5) * cw, (r + 0.5) * ch);
+    }
+  }
+  for (const idx of glowList) {
+    const c = idx % cols, r = (idx / cols) | 0;
+    const g = glowBuf[idx];
+    ctx.save();
+    ctx.shadowColor = css(colBuf[idx]);
+    ctx.shadowBlur = ch * (0.9 + g * 1.5);
+    ctx.fillStyle = css(colBuf[idx]);
+    ctx.fillText(String.fromCharCode(charBuf[idx]), (c + 0.5) * cw, (r + 0.5) * ch);
+    ctx.restore();
+  }
+  return n;
+}
+
+// 全屏柔光散射：把画面降采样后模糊、以 lighter 叠加，让亮字符向外晕开。
+// 暗部亮度极低，不会把背景抬灰；离屏降采样以控制开销。
+let bloomCv = null, bloomCtx = null;
+function applyBloom(strength = 0.15, blurPx = 0) {
+  if (!bloomCv) {
+    bloomCv = document.createElement("canvas");
+    bloomCtx = bloomCv.getContext("2d");
+  }
+  const bw = Math.max(2, (W / 3) | 0), bh = Math.max(2, (H / 3) | 0);
+  if (bloomCv.width !== bw || bloomCv.height !== bh) {
+    bloomCv.width = bw; bloomCv.height = bh;
+  }
+  bloomCtx.clearRect(0, 0, bw, bh);
+  bloomCtx.drawImage(canvas, 0, 0, bw, bh);
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  ctx.globalAlpha = strength;
+  ctx.imageSmoothingEnabled = true;
+  ctx.filter = `blur(${blurPx || U * 0.55}px)`;
+  ctx.drawImage(bloomCv, 0, 0, bw, bh, 0, 0, W, H);
+  ctx.restore();
+}
+
+function drawRoseHUD(rt, letters, openN, fallN) {
+  const hudPx = U * 1.0;
+  const x = U * 1.6;
+  let y = H - U * 5.7;
+  ctx.save();
+  ctx.font = `${hudPx}px ${MONO}`;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
+  const SIGN = "rgb(176,168,196)", DIM = "rgb(96,104,122)",
+        VAL = "rgb(214,222,238)", ACC = "rgb(255,196,90)";
+
+  ctx.fillStyle = SIGN;
+  ctx.fillText("© Desiby Pao", x, y);
+  y += hudPx * 1.5;
+
+  if (rt < R_START0 + 0.4) {
+    const pct = clamp(rt / R_START0, 0, 1) * 100;
+    ctx.fillStyle = DIM; ctx.fillText("growing ", x, y);
+    let cx = x + ctx.measureText("growing ").width;
+    ctx.fillStyle = VAL; ctx.fillText(pct.toFixed(1) + "%", cx, y);
+  } else {
+    ctx.fillStyle = DIM; ctx.fillText("roses open ", x, y);
+    let cx = x + ctx.measureText("roses open ").width;
+    ctx.fillStyle = VAL; ctx.fillText(`${openN}/${N_ROSES}`, cx, y);
+    cx += ctx.measureText(`${openN}/${N_ROSES}`).width + cw * 2;
+    ctx.fillStyle = DIM; ctx.fillText("petals falling ", cx, y);
+    cx += ctx.measureText("petals falling ").width;
+    ctx.fillStyle = VAL; ctx.fillText(String(fallN), cx, y);
+  }
+  y += hudPx * 1.5;
+
+  ctx.fillStyle = DIM; ctx.fillText("letters ", x, y);
+  let cx = x + ctx.measureText("letters ").width;
+  ctx.fillStyle = VAL; ctx.fillText(letters.toLocaleString("en-US"), cx, y);
+
+  ctx.textAlign = "right";
+  ctx.fillStyle = ACC;
+  ctx.fillText("t " + rt.toFixed(2).padStart(5, "0") + "s", W - U * 1.6, U * 1.8);
+  if (paused) {
+    ctx.textAlign = "center";
+    ctx.fillText("❚❚ paused", OX, U * 1.8);
+  }
+  ctx.restore();
+}
+
+function drawRoseMessage(rt, msgY) {
+  if (rt < R_MSG) return;
+  const fs = U * 1.9;
+  const L = textLayout(R_MSG_TEXT, fs);
+  const typeDur = R_MSG_TEXT.length / T_TYPE_CPS;
+  const shown = Math.min(L.chars.length, ((rt - R_MSG) * T_TYPE_CPS) | 0);
+  ctx.save();
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  // 主文字：暖白偏粉，逐字打字并带柔和呼吸辉光
+  if (shown > 0) {
+    ctx.font = `${fs}px ${MONO}`;
+    for (let i = 0; i < shown; i++) {
+      const c = L.chars[i];
+      if (c === " ") continue;
+      const x = OX - L.totalW / 2 + L.prefix[i] + L.advs[i] / 2;
+      const alpha = 0.9 + 0.1 * Math.sin(rt * 4 + i);
+      ctx.globalAlpha = alpha;
+      ctx.shadowColor = "rgba(255,120,150,0.85)";
+      ctx.shadowBlur = U * 0.95;
+      ctx.fillStyle = "rgb(255,232,238)";
+      ctx.fillText(c, x, msgY);
+    }
+  }
+
+  // 署名 jvjv：打字完成后淡入，右对齐于主文字末端下方
+  const signA = clamp((rt - (R_MSG + typeDur + 0.45)) / 0.8, 0, 1);
+  if (signA > 0) {
+    const sf = U * 0.82;
+    ctx.font = `${sf}px ${MONO}`;
+    ctx.textAlign = "right";
+    ctx.globalAlpha = signA;
+    ctx.shadowColor = "rgba(255,196,120,0.7)";
+    ctx.shadowBlur = U * 0.55;
+    ctx.fillStyle = "rgb(255,214,160)";
+    ctx.fillText(SIGN_TEXT, OX + L.totalW / 2, msgY + U * 1.45);
+  }
+  ctx.restore();
+}
+
+function renderRose(rt) {
+  const { rws, rgy, msgY } = roseLayout2D();
+  const LX = LIGHT_DIR[0], LY = LIGHT_DIR[1], LZ = LIGHT_DIR[2];
+  const mrect = roseMsgRect(rt, msgY);
+  const inClear = (px, py) => mrect && px > mrect.x0 && px < mrect.x1 && py > mrect.y0 && py < mrect.y1;
+
+  // ---- 星空 + 十字芒 ----
+  for (const s of R_STARS) {
+    const tw = 0.3 + 0.7 * (0.5 + 0.5 * Math.sin(rt * s.sp + s.ph));
+    const sx = s.fx * W + Math.sin(rt * 0.08 + s.ph) * 6;
+    const sy = s.fy * H;
+    if (inClear(sx, sy)) continue;
+    put((sx / cw) | 0, (sy / ch) | 0, -9000, s.ch.charCodeAt(0),
+      tw > 0.75 ? 35 : (tw > 0.45 ? 29 : 31), s.big ? tw * 0.8 : 0);
+  }
+  for (const f of R_FLARES) {
+    const fl = Math.pow(0.5 + 0.5 * Math.sin(rt * f.sp + f.ph), 3);
+    if (fl < 0.15) continue;
+    const cx = f.fx * W, cy = f.fy * H;
+    if (inClear(cx, cy)) continue;
+    const gx = (cx / cw) | 0, gy = (cy / ch) | 0;
+    // 短而断续的十字微光，避免加密网格下拉成长硬线
+    const reach = Math.max(2, Math.round(U * (1.0 + 2.0 * fl) / ch));
+    for (let k = -reach; k <= reach; k++) {
+      if (k !== 0 && (k & 1) === 0) continue;
+      const fade = Math.pow(1 - Math.abs(k) / reach, 2) * fl * 0.5;
+      if (fade < 0.05) continue;
+      put(gx + k, gy, -8900, "-".charCodeAt(0), 35, fade);
+      put(gx, gy + k, -8900, "|".charCodeAt(0), 35, fade);
+    }
+    put(gx, gy, -8800, "+".charCodeAt(0), 35, fl * 0.6);
+  }
+
+  const project = (x, y, z) => {
+    const persp = CAM / (CAM - z);
+    return { sx: OX + x * rws * persp, sy: rgy - y * rws * persp, d: z };
+  };
+
+  // ---- 静态点 ----
+  for (const p of RP) {
+    if (rt < p.t0) continue;
+    const { sx, sy, d } = project(p.x, p.y, p.z);
+    if (sx < -cw || sx > W + cw || sy < -ch || sy > H + ch) continue;
+    const col = (sx / cw) | 0, row = (sy / ch) | 0;
+    const diff = Math.max(0, p.nx * LX + p.ny * LY + p.nz * LZ);
+    let ci = 0, glow = 0, code = p.ch;
+    const seed = p.ph + (p.x * 13.7 + p.y * 7.3);
+    if (p.kind === "leaf") {
+      const lv = clamp((0.05 + 0.48 * diff + 0.12 * Math.sin(p.ph * 9)) * RAMP.rleaf.length | 0, 0, RAMP.rleaf.length - 1);
+      ci = RAMP.rleaf[lv];
+      code = glyphCode(lv <= 0 ? GLYPH.leaf0 : (lv >= 3 ? GLYPH.leaf2 : GLYPH.leaf1), seed);
+    } else if (p.kind === "stem") {
+      ci = diff > 0.6 ? RAMP.rleaf[1] : RAMP.rleaf[0];
+      code = glyphCode(GLYPH.stem, seed);
+    } else if (p.kind === "paper") {
+      const lv = diff > 0.55 ? 2 : (diff > 0.25 ? 1 : 0);
+      ci = RAMP.paper[lv];
+      code = glyphCode(lv === 0 ? GLYPH.paper0 : (lv === 2 ? GLYPH.paper2 : GLYPH.paper1), seed);
+    } else if (p.kind === "rim") {
+      ci = RAMP.paper[2]; glow = 0.2;
+      code = glyphCode(GLYPH.rim, seed);
+    } else { // ribbon
+      ci = RAMP.gold[diff > 0.5 ? 3 : (diff > 0.2 ? 2 : 1)];
+      glow = 0.25 + 0.2 * Math.sin(rt * 2.4 + p.ph);
+      code = glyphCode(GLYPH.ribbon, seed);
+    }
+    put(col, row, d, code, ci, glow);
+  }
+
+  // ---- 19 朵玫瑰（开放 morph） ----
+  let openN = 0;
+  const SPHERE_N = 230;
+  for (let k = 0; k < N_ROSES; k++) {
+    const R = ROSES[k];
+    const F = R.face;
+    const e = clamp((rt - R.start) / R_OPEN_D, 0, 1);
+    if (e <= 0) continue;
+    if (e >= 1) openN++;
+    const ec = 1 - Math.pow(1 - e, 3); // easeOutCubic
+    const B = roseBasis(F);
+    const rscale = (0.52 + 0.50 * ec) * R.size;
+    const nscale = (1.30 - 0.74 * ec) * R.size;
+    for (let i = 0; i < SPHERE_N; i++) {
+      const yy = 1 - (i / (SPHERE_N - 1)) * 2;
+      const rr = Math.sqrt(Math.max(0, 1 - yy * yy));
+      const ga = i * 2.399963;
+      const qx = Math.cos(ga) * rr, qy = yy, qz = Math.sin(ga) * rr;
+      const theta = Math.atan2(qy, qx);
+      const rad = Math.sqrt(qx * qx + qy * qy);
+      const ripple = 0.10 * Math.sin(theta * 5 + rad * 9 - ec * 2.2) * ec;
+      const lx = qx * rscale;
+      const ly = qy * rscale;
+      const lz = qz * nscale + ripple * R.size;
+      const wx = R.p[0] + B.rx * lx + B.ux * ly + F[0] * lz;
+      const wy = R.p[1] + B.ry * lx + B.uy * ly + F[1] * lz;
+      const wz = R.p[2] + B.rz * lx + B.uz * ly + F[2] * lz;
+      const nx = B.rx * qx + B.ux * qy + F[0] * qz;
+      const ny = B.ry * qx + B.uy * qy + F[1] * qz;
+      const nz = B.rz * qx + B.uz * qy + F[2] * qz;
+      const { sx, sy, d } = project(wx, wy, wz);
+      if (sx < -cw || sx > W + cw || sy < -ch || sy > H + ch) continue;
+      const diff = Math.max(0, nx * LX + ny * LY + nz * LZ);
+      const spiral = 0.5 + 0.5 * Math.sin(theta * 5 + rad * 9 - ec * 2.2);
+      let lv = ((0.16 + 0.72 * diff) * (0.62 + 0.38 * spiral) * (0.45 + 0.55 * ec) * 4.4) | 0;
+      lv = clamp(lv, 0, RAMP.rose.length - 2);
+      if (diff > 0.86 && qz > 0.35 && ec > 0.6) lv = RAMP.rose.length - 1;
+      const ci = RAMP.rose[lv];
+      // 按明暗密度选字符；未开的花苞用紧实粗字符
+      let gi = ec < 0.4 ? 2 : lv;
+      const set = PETAL_GLYPH[clamp(gi, 0, PETAL_GLYPH.length - 1)];
+      const code = set[(hashR(i, k) * set.length) | 0].charCodeAt(0);
+      const glow = ec < 1 ? (1 - ec) * 0.5 : 0;
+      put((sx / cw) | 0, (sy / ch) | 0, d, code, ci, glow);
+    }
+
+    // 开花火花 pops
+    const age = rt - (R.start + R_OPEN_D);
+    if (age > 0 && age < 1.4) {
+      for (let j = 0; j < 14; j++) {
+        const a = hashR(j, k) * TAU;
+        const up = 0.4 + 0.8 * hashR(j + 9, k);
+        const speed = 0.45 + 0.5 * hashR(j + 3, k);
+        const vx = Math.cos(a) * speed, vz = Math.sin(a) * speed;
+        const wx = R.p[0] + R.d[0] * 0.12 + vx * age;
+        const wy = R.p[1] + R.d[1] * 0.12 + up * speed * age - 0.9 * age * age;
+        const wz = R.p[2] + R.d[2] * 0.12 + vz * age;
+        const fade = Math.pow(1 - age / 1.4, 1.2) * (0.8 + 0.5 * hashR(j + 5, k));
+        const { sx, sy, d } = project(wx, wy, wz);
+        put((sx / cw) | 0, (sy / ch) | 0, d,
+          (hashR(j + 7, k) > 0.5 ? "*" : "+").charCodeAt(0),
+          hashR(j + 11, k) > 0.5 ? 17 : 35, fade);
+      }
+    }
+  }
+
+  // ---- 循环落瓣 ----
+  let fallN = 0;
+  if (rt >= R_FALL) {
+    const fallFrom = [];
+    for (let k = 0; k < N_ROSES; k++) if (ROSES[k].d[2] > -0.3) fallFrom.push(k);
+    for (let n = 0; n < R_NFALL; n++) {
+      const since = rt - R_FALL - n * R_FALL_PERIOD / R_NFALL;
+      if (since < 0) continue;
+      const age = since % R_FALL_PERIOD;
+      if (age > 4.2) continue;
+      fallN++;
+      const k = fallFrom[(hashR(n, 1) * fallFrom.length) | 0] || 0;
+      const R = ROSES[k];
+      const c = hashR(n, 2), dd = hashR(n, 3), e = hashR(n, 4), f = hashR(n, 5), g = hashR(n, 6);
+      const sx0 = R.p[0] + Math.cos(c * TAU) * 0.1;
+      const sy0 = R.p[1] + 0.05;
+      const sz0 = R.p[2] + Math.sin(c * TAU) * 0.1;
+      const wx = sx0 + 0.2 * (c - 0.5) * age + 0.06 * Math.sin(age * (2 + 2 * dd) + n);
+      const wy = sy0 - 0.30 * age + 0.10 * age * f + 0.05 * Math.cos(age * 2 + g);
+      const wz = sz0 + 0.25 * (e - 0.5) * age + 0.06 * Math.cos(age * (2 + g) + n);
+      const fade = smoothstep(0, 0.3, age) * smoothstep(0, 0.6, R_FALL_PERIOD - age);
+      const pose = [",", "'", "$", "s"][(age * (3 + 3 * dd) + e * 8 | 0) % 4];
+      const { sx, sy, d } = project(wx, wy, wz);
+      put((sx / cw) | 0, (sy / ch) | 0, d, pose.charCodeAt(0),
+        fade > 0.5 ? 40 : 39, 0.25 + 0.4 * fade);
+    }
+  }
+
+  const letters = flushGrid();
+  drawRoseMessage(rt, msgY);
+  drawRoseHUD(rt, letters, openN, fallN);
+
+  // 重播提示
+  if (rt > R_MSG + 3) {
+    const a = 0.25 + 0.18 * Math.sin(rt * 2);
+    ctx.save();
+    ctx.font = `${U * 0.78}px ${MONO}`;
+    ctx.textAlign = "center";
+    ctx.fillStyle = `rgba(150,160,185,${a})`;
+    ctx.fillText("click anywhere to replay", OX, H - U * 1.4);
+    ctx.restore();
+  }
+
+  applyBloom(0.16);
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min((now - (frame._last || now)) / 1000, 0.05);
+  frame._last = now;
+  if (!paused) {
+    simT += dt;
+    if (!dragging) {
+      userRot += dragVel;
+      dragVel *= 0.94;
+    }
+    // 玫瑰停留结束后无人操作则整体循环回圣诞树
+    if (simT > T_TREE_END + T_ROSE_AUTO) simT = 0;
+  }
+  const t = simT;
+  const rot = t * ROT_SPEED + userRot;
+  const cr = Math.cos(rot), sr = Math.sin(rot);
+
+  // 背景
+  const bg = ctx.createRadialGradient(OX, H * 0.44, 10, OX, H * 0.5, Math.max(W, H) * 0.75);
+  bg.addColorStop(0, "#070d16");
+  bg.addColorStop(0.55, "#04070c");
+  bg.addColorStop(1, "#02040a");
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  depthBuf.fill(-1e9);
+  charBuf.fill(32);
+  colBuf.fill(0);
+  glowBuf.fill(0);
+
+  // ---- 场景分流：圣诞树 / 玫瑰花束 ----
+  if (simT >= T_TREE_END) {
+    renderRose(simT - T_TREE_END);
+    return;
+  }
+
+  // 祝福文字：逐字打字；中英文按全角/半角分别计宽
+  const msgOn = t >= T_MSG;
+  const msgCount = msgOn ? Math.min(MESSAGE.length, ((t - T_MSG) * T_TYPE_CPS) | 0) : 0;
+  lettersShown = msgCount;
+  // 文字位于原版第 65 行附近；使用 UI 单位而非加密网格
+  const msgY = H * (65.5 / 74);
+  const msgEm = U * 1.06;
+  const ML = textLayout(MESSAGE, msgEm);
+  const msgTotalW = ML.totalW;
+  const msgXStart = OX - msgTotalW / 2;
+  const clearX0 = msgXStart - 3 * U;
+  const clearX1 = msgXStart + ML.prefix[msgCount] + 3 * U;
+  const clearY0 = msgY - 1.5 * U;
+  const clearY1 = msgY + 2.6 * U; // 下方预留署名行
+  const inMsgClear = (px, py) =>
+    msgOn && px > clearX0 && px < clearX1 && py > clearY0 && py < clearY1;
+
+  // ---- 星空 ----
+  for (const s of stars) {
+    const tw = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(t * s.sp + s.ph));
+    const sx = s.fx * W, sy = s.fy * H;
+    if (inMsgClear(sx, sy)) continue;
+    const ci = tw > 0.8 ? 30 : (tw > 0.5 ? 29 : 31);
+    put((sx / cw) | 0, (sy / ch) | 0, -9000,
+      s.ch.charCodeAt(0), ci, s.big ? tw * 0.9 : 0);
+  }
+
+  // ---- 透视雪面：地平线约在 y=0.85 世界高度，向下展开到镜头前 ----
+  const horizonY = GY - WS * 0.85;
+  const groundBottom = H - ch * 1.2;
+  for (const g of ground) {
+    const py = horizonY + g.fr * (groundBottom - horizonY);
+    if (py > H - 2 || py < 0) continue;
+    const px = g.fx * W + Math.sin(t * 0.15 + g.ph) * cw * 0.3;
+    if (inMsgClear(px, py)) continue;
+    const level = g.fr > 0.88 ? 2 : (g.fr > 0.6 ? 1 : 0);
+    const ci = RAMP.ground[level];
+    put((px / cw) | 0, (py / ch) | 0, -8000 + g.fr,
+      g.ch.charCodeAt(0), ci, 0);
+  }
+
+  // ---- 3D 点云 ----
+  lightsOn = 0;
+  const LX = LIGHT_DIR[0], LY = LIGHT_DIR[1], LZ = LIGHT_DIR[2];
+
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    if (t < p.t0) continue;
+
+    let wx = p.x, wy = p.y, wz = p.z;
+
+    // pop 缩放（彩球 / 礼物）
+    if (p.m === M.BALL || p.m === M.GIFT) {
+      const pp = clamp((t - p.t0) / 0.55, 0, 1);
+      if (pp < 1) {
+        const s = easeOutBack(pp);
+        wx = p.cx + (wx - p.cx) * s;
+        wy = p.cy + (wy - p.cy) * s;
+        wz = p.cz + (wz - p.cz) * s;
+      }
+    }
+
+    // 绕 Y 旋转
+    const rx = wx * cr + wz * sr;
+    const rz = -wx * sr + wz * cr;
+    const persp = CAM / (CAM - rz);
+    const sx = OX + rx * WS * zoom * persp;
+    const sy = GY - wy * WS * zoom * persp;
+    if (sx < -cw || sx > W + cw || sy < -ch || sy > H + ch) continue;
+
+    const col = (sx / cw) | 0;
+    const row = (sy / ch) | 0;
+
+    // 法线旋转 + 漫反射
+    const nx = p.nx * cr + p.nz * sr;
+    const nz = -p.nx * sr + p.nz * cr;
+    const diff = Math.max(0, nx * LX + p.ny * LY + nz * LZ);
+
+    let ci = 0, glow = 0;
+
+    if (p.m === M.PINE) {
+      if (p.snow) {
+        ci = RAMP.snow[0];
+        glow = 0.25 + 0.2 * Math.sin(t * 1.5 + p.ph);
+      } else {
+        let l = (0.14 + 1.02 * diff) * (p.ao === undefined ? 1 : p.ao);
+        l *= 0.85 + 0.15 * Math.sin(p.ph * 7.3);
+        const lv = clamp((l * RAMP.pine.length) | 0, 0, RAMP.pine.length - 1);
+        ci = RAMP.pine[lv];
+      }
+    } else if (p.m === M.INNER) {
+      const rnd = 0.5 + 0.5 * Math.sin(p.ph * 12.9898);
+      const lv = clamp((0.7 + diff * 2.1 + rnd * 0.9 + (p.ao - 0.85)) | 0, 0, 3);
+      ci = RAMP.pine[lv];
+    } else if (p.m === M.TRUNK) {
+      let l = 0.35 + 0.7 * diff;
+      if (p.bark < 0.9) l *= 0.7;
+      const lv = clamp((l * RAMP.trunk.length) | 0, 0, 2);
+      ci = RAMP.trunk[lv];
+    } else if (p.m === M.BALL) {
+      const ramp = p.ballKind === "red" ? RAMP.red
+        : p.ballKind === "silver" ? RAMP.silver : RAMP.gold;
+      const lv = diff > 0.62 ? ramp.length - 1 : (diff > 0.28 ? Math.min(1, ramp.length - 1) : 0);
+      ci = ramp[lv];
+    } else if (p.m === M.LIGHT) {
+      const tw = 0.5 + 0.5 * Math.sin(t * p.freq + p.ph);
+      const blink = Math.sin(t * p.freq * 0.37 + p.ph * 2.1);
+      const power = blink < -0.85 ? 0.2 : (0.55 + 0.45 * tw);
+      const ramp = p.warm ? RAMP.warm : RAMP.cool;
+      const lv = power > 0.72 ? ramp.length - 1 : (power > 0.45 ? 1 : 0);
+      ci = ramp[lv];
+      glow = 0.85 + power * 1.25;
+    } else if (p.m === M.GARLAND) {
+      const tw = 0.5 + 0.5 * Math.sin(t * 3.2 + p.ph + p.u * 9.0);
+      let lv = diff > 0.5 ? 3 : (diff > 0.22 ? 2 : 1);
+      if (tw > 0.82) lv = Math.min(3, lv + 1);
+      ci = RAMP.gold[lv];
+      glow = 0.25 + 0.55 * tw;
+    } else if (p.m === M.GIFT) {
+      const ramp = p.ramp;
+      let lv = diff > 0.6 ? ramp.length - 1 : (diff > 0.25 ? Math.min(1, ramp.length - 1) : 0);
+      if (p.ribbon) lv = Math.min(ramp.length - 1, lv + 1);
+      ci = ramp[clamp(lv, 0, ramp.length - 1)];
+    }
+
+    put(col, row, rz, p.ch, ci, glow);
+  }
+
+  // 灯数：按点亮时间统计（每盏灯一个 t0）
+  lightsOn = 0;
+  for (const t0 of lightT0) if (t >= t0) lightsOn++;
+
+  // ---- 树顶星（billboard 屏幕空间） ----
+  if (t >= T_STAR) {
+    const on = smoothstep(T_STAR, T_STAR + 0.6, t);
+    const flash = Math.pow(1 - clamp((t - T_STAR) / 1.0, 0, 1), 2);
+    const cxg = OX / cw;
+    const cyg = (GY - (Y1 + 0.09) * WS) / ch;
+    const size = (2.0 + 2.2 * on) * (1 + 0.05 * Math.sin(t * 2.4)) * (1 + 0.8 * flash);
+
+    // 八道细芒（朝下的不画，避免扎进树里）
+    for (let k = 0; k < 8; k++) {
+      const ang = k * TAU / 8 + 0.10 * Math.sin(t * 0.7);
+      if (Math.sin(ang) < -0.3) continue;
+      const reach = size * (3.0 + 0.8 * Math.sin(t * 3 + k * 1.3)) *
+        (k % 2 === 0 ? 1.0 : 0.62) * (1 + 0.6 * flash);
+      const chRay = "-|/\\"[((Math.round((ang * DEG) % 180 / 45) % 4) + 4) % 4];
+      for (let s = size * 1.05; s < reach; s += 0.5) {
+        const fade = 1 - (s - size) / Math.max(1, reach - size);
+        const gx = cxg + Math.cos(ang) * s;
+        const gy = cyg - Math.sin(ang) * s;
+        put(gx | 0, gy | 0, 9000, chRay.charCodeAt(0),
+          flash > 0.4 ? 35 : 34, fade * (0.5 + flash));
+      }
+    }
+
+    // 填充五角星
+    const R = size * 1.15;
+    const rIn = R * 0.42;
+    const verts = [];
+    for (let k = 0; k < 10; k++) {
+      const rr = k % 2 === 0 ? R : rIn;
+      const a = -Math.PI / 2 + k * Math.PI / 5;
+      verts.push([Math.cos(a) * rr, Math.sin(a) * rr]);
+    }
+    const x0 = Math.floor(cxg - R - 1), x1 = Math.ceil(cxg + R + 1);
+    const y0 = Math.floor(cyg - R - 1), y1 = Math.ceil(cyg + R + 1);
+    for (let gy = y0; gy <= y1; gy++) {
+      for (let gx = x0; gx <= x1; gx++) {
+        if (inPoly(gx + 0.5 - cxg, -(gy + 0.5 - cyg), verts)) {
+          const h = ((gx * 73856093) ^ (gy * 19349663)) >>> 0;
+          const chCode = (h % 3 === 0) ? "@".charCodeAt(0) : "#".charCodeAt(0);
+          put(gx, gy, 9100, chCode, flash > 0.45 ? 35 : (h % 4 === 0 ? 35 : 34),
+            0.7 + flash * 1.6);
+        }
+      }
+    }
+  }
+
+  // ---- 输出字符网格（共用分桶绘制） ----
+  let letterCount = flushGrid();
+
+  // ---- 祝福文字：逐格打字，每两格一组，红/金/绿随时间流动 ----
+  if (msgCount > 0) {
+    ctx.save();
+    ctx.font = `${msgEm}px ${MONO}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const msgPal = [13, 16, 20]; // RED / GOLD / GREEN_BOX
+    const shift = Math.floor(t * 1.5);
+    for (let i = 0; i < msgCount; i++) {
+      const ch2 = ML.chars[i];
+      if (ch2 === " ") continue;
+      const x = msgXStart + ML.prefix[i] + ML.advs[i] / 2;
+      const group = (Math.floor(i / 2) + shift) % 3;
+      const ci = msgPal[group];
+      const alpha = 0.88 + 0.12 * Math.sin(t * 5 + i);
+      ctx.shadowColor = css(ci);
+      ctx.shadowBlur = U * 0.95;
+      ctx.fillStyle = css(ci);
+      ctx.globalAlpha = alpha;
+      ctx.fillText(ch2, x, msgY);
+      letterCount++;
+    }
+
+    // 署名 jvjv：全部打完后淡入，右对齐于主句末端下方
+    const typeEnd = T_MSG + MESSAGE.length / T_TYPE_CPS;
+    const signA = clamp((t - typeEnd - 0.4) / 0.8, 0, 1);
+    if (signA > 0) {
+      const sf = U * 0.8;
+      ctx.font = `${sf}px ${MONO}`;
+      ctx.textAlign = "right";
+      ctx.globalAlpha = signA;
+      ctx.shadowColor = "rgba(255,196,110,0.75)";
+      ctx.shadowBlur = U * 0.6;
+      ctx.fillStyle = "rgb(255,216,164)";
+      ctx.fillText(SIGN_TEXT, msgXStart + msgTotalW, msgY + U * 2.05);
+    }
+    ctx.restore();
+  }
+
+  // ---- HUD ----
+  drawHUD(t, rot, letterCount);
+
+  // ---- 操作提示（仅宽屏；数秒后淡出） ----
+  if (W > 820) {
+    const hintA = t < 7 ? 0.55 : 0.18;
+    ctx.save();
+    ctx.font = `${U * 0.72}px ${MONO}`;
+    ctx.textAlign = "center";
+    ctx.fillStyle = `rgba(120,132,158,${hintA})`;
+    ctx.fillText("SPACE pause · R restart · S screenshot · drag to rotate",
+      OX, H - U * 1.2);
+    ctx.restore();
+  }
+
+  applyBloom(0.15);
+}
+
+function inPoly(px, py, verts) {
+  let inside = false;
+  for (let i = 0, j = verts.length - 1; i < verts.length; j = i++) {
+    const xi = verts[i][0], yi = verts[i][1];
+    const xj = verts[j][0], yj = verts[j][1];
+    const hit = ((yi > py) !== (yj > py)) &&
+      (px < (xj - xi) * (py - yi) / ((yj - yi) || 1e-9) + xi);
+    if (hit) inside = !inside;
+  }
+  return inside;
+}
+
+function drawHUD(t, rot, letters) {
+  const hudPx = U * 1.0;
+  const x = U * 1.6;
+  let y = H - U * 5.7;
+  ctx.save();
+  ctx.font = `${hudPx}px ${MONO}`;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
+
+  const SIGN = "rgb(176,168,196)";
+  const DIM  = "rgb(96,104,122)";
+  const VAL  = "rgb(214,222,238)";
+  const ACC  = "rgb(255,196,90)";
+
+  ctx.fillStyle = SIGN;
+  ctx.fillText("© Desiby Pao", x, y);
+  y += hudPx * 1.5;
+
+  const deg = ((rot * DEG) % 360 + 360) % 360;
+  const rotStr = deg.toFixed(2).padStart(6, "0") + "°";
+  ctx.fillStyle = DIM;
+  ctx.fillText("rotation ", x, y);
+  let cx = x + ctx.measureText("rotation ").width;
+  ctx.fillStyle = VAL;
+  ctx.fillText(rotStr, cx, y);
+  cx += ctx.measureText(rotStr).width + cw * 2;
+  ctx.fillStyle = DIM;
+  ctx.fillText("lights ", cx, y);
+  cx += ctx.measureText("lights ").width;
+  ctx.fillStyle = VAL;
+  ctx.fillText(String(lightsOn), cx, y);
+  y += hudPx * 1.5;
+
+  ctx.fillStyle = DIM;
+  ctx.fillText("letters ", x, y);
+  cx = x + ctx.measureText("letters ").width;
+  ctx.fillStyle = VAL;
+  ctx.fillText(letters.toLocaleString("en-US"), cx, y);
+
+  // 右上时间
+  ctx.textAlign = "right";
+  ctx.fillStyle = ACC;
+  const tStr = "t " + t.toFixed(2).padStart(5, "0") + "s";
+  ctx.fillText(tStr, W - U * 1.6, U * 1.8);
+
+  if (paused) {
+    ctx.textAlign = "center";
+    ctx.fillStyle = ACC;
+    ctx.fillText("❚❚ paused", OX, U * 1.8);
+  }
+  ctx.restore();
+}
+
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
